@@ -1,0 +1,21 @@
+services:
+  shelf2server:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      UPC_PASSWORD: "${UPC_PASSWORD:?set UPC_PASSWORD in your environment or a .env file}"
+      # Optional: configure here instead of in the Settings page
+      # TMDB_API_KEY: ""
+      # JELLYFIN_URL: "http://jellyfin:8096"
+      # JELLYFIN_API_KEY: ""
+      MOVIES_DIR: /movies
+      TV_DIR: /tv
+    volumes:
+      - upc-data:/data
+      # Point these at the folders Jellyfin reads (the container runs as uid 1000, so it must be able to write there)
+      - /path/to/media/Movies:/movies
+      - /path/to/media/TV:/tv
+volumes:
+  upc-data:

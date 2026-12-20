@@ -1,0 +1,394 @@
+"""SQLite storage: discs, scan queue and lookup cache. Schema changes go through MIGRATIONS."""
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+
+from .cleaning import folder_name
+
+MIGRATIONS = [
+    """
+    CREATE TABLE discs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      upc TEXT UNIQUE,
+      kind TEXT NOT NULL DEFAULT 'movie',
+      title TEXT NOT NULL,
+      year TEXT NOT NULL DEFAULT '',
+      tmdb_id INTEGER,
+      runtime TEXT NOT NULL DEFAULT '',
+      genres TEXT NOT NULL DEFAULT '',
+      rating TEXT NOT NULL DEFAULT '',
+      director TEXT NOT NULL DEFAULT '',
+      cast_names TEXT NOT NULL DEFAULT '',
+      plot TEXT NOT NULL DEFAULT '',
+      poster_path TEXT NOT NULL DEFAULT '',
+      folder TEXT NOT NULL DEFAULT '',
+      notes TEXT NOT NULL DEFAULT '',
+      exported_at TEXT,
+      in_jellyfin INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_discs_tmdb ON discs(kind, tmdb_id);
+    CREATE TABLE scans(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      upc TEXT NOT NULL,
+      kind TEXT NOT NULL DEFAULT 'movie',
+      status TEXT NOT NULL,
+      raw_title TEXT NOT NULL DEFAULT '',
+      message TEXT NOT NULL DEFAULT '',
+      candidates TEXT NOT NULL DEFAULT '[]',
+      disc_id INTEGER,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_scans_status ON scans(status);
+    CREATE TABLE upc_cache(
+      upc TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+    """,
+    "ALTER TABLE discs ADD COLUMN ripped_at TEXT;",
+    # Pipeline: ripped_at = MakeMKV finished; converted_at = final file is in the library folder.
+    # pending_mkv = the ripped file kept on disk while it waits for HandBrake.
+    """
+    ALTER TABLE discs ADD COLUMN converted_at TEXT;
+    ALTER TABLE discs ADD COLUMN pending_mkv TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN convert_preset TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN origin TEXT NOT NULL DEFAULT 'scan';
+    UPDATE discs SET converted_at=ripped_at WHERE ripped_at IS NOT NULL;
+    """,
+    # Subtitles: subs_at = an English .en.srt sits next to the video; subs_note = what happened last time.
+    """
+    ALTER TABLE discs ADD COLUMN subs_at TEXT;
+    ALTER TABLE discs ADD COLUMN subs_note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN video_path TEXT NOT NULL DEFAULT '';
+    """,
+]
+
+DISC_FIELDS = [
+    "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
+    "director", "cast_names", "plot", "poster_path", "notes",
+]
+SORTS = {"title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
+         "runtime": "CAST(runtime AS INTEGER)", "upc": "upc"}
+
+
+class DuplicateError(Exception):
+    pass
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _like(text):
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+class Database:
+    def __init__(self, path, on_change=None):
+        self.path = path
+        self.on_change = on_change
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA foreign_keys=ON")
+        self._migrate()
+
+    # -- plumbing -----------------------------------------------------------
+    def _migrate(self):
+        with self._lock:
+            version = self.conn.execute("PRAGMA user_version").fetchone()[0]
+            for i in range(version, len(MIGRATIONS)):
+                self.conn.executescript("BEGIN;" + MIGRATIONS[i] + "PRAGMA user_version=%d;COMMIT;" % (i + 1))
+
+    def _run(self, sql, params=()):
+        with self._lock:
+            return self.conn.execute(sql, params)
+
+    def _all(self, sql, params=()):
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def _one(self, sql, params=()):
+        rows = self._all(sql, params)
+        return rows[0] if rows else None
+
+    def _changed(self):
+        if self.on_change:
+            try:
+                self.on_change()
+            except Exception:  # never let a backup hook break a write
+                pass
+
+    def close(self):
+        with self._lock:
+            self.conn.close()
+
+    # -- discs --------------------------------------------------------------
+    @staticmethod
+    def _clean_disc(data):
+        d = {}
+        for f in DISC_FIELDS:
+            v = data.get(f)
+            if f == "tmdb_id":
+                try:
+                    v = int(v) if v not in (None, "") else None
+                except (TypeError, ValueError):
+                    v = None
+            elif f == "upc":
+                v = (str(v).strip() or None) if v else None
+            elif f == "kind":
+                v = "tv" if v == "tv" else "movie"
+            else:
+                v = "" if v is None else str(v).strip()
+            d[f] = v
+        d["folder"] = folder_name(d["title"], d["year"], d["tmdb_id"])
+        return d
+
+    def add_disc(self, data, origin="scan"):
+        d = self._clean_disc(data)
+        if not d["title"]:
+            raise ValueError("A title is required")
+        d["origin"] = "jellyfin" if origin == "jellyfin" else "scan"
+        ts = now()
+        cols = list(d) + ["created_at", "updated_at"]
+        vals = list(d.values()) + [ts, ts]
+        try:
+            cur = self._run("INSERT INTO discs(%s) VALUES(%s)" % (",".join(cols), ",".join("?" * len(cols))), vals)
+        except sqlite3.IntegrityError:
+            raise DuplicateError("That UPC is already in your library")
+        self._changed()
+        return self.get_disc(cur.lastrowid)
+
+    def upsert_disc(self, data):
+        """Insert, or update the disc with the same UPC. Returns (disc, created)."""
+        existing = self.find_disc_by_upc(data.get("upc")) if data.get("upc") else None
+        if existing:
+            return self.update_disc(existing["id"], data), False
+        return self.add_disc(data), True
+
+    def get_disc(self, disc_id):
+        return self._one("SELECT * FROM discs WHERE id=?", (disc_id,))
+
+    def find_disc_by_upc(self, upc):
+        return self._one("SELECT * FROM discs WHERE upc=?", (upc,)) if upc else None
+
+    def find_disc_by_tmdb(self, kind, tmdb_id):
+        return self._one("SELECT * FROM discs WHERE kind=? AND tmdb_id=?", (kind, tmdb_id))
+
+    def update_disc(self, disc_id, data):
+        cur = self.get_disc(disc_id)
+        if not cur:
+            return None
+        merged = dict(cur)
+        merged.update({k: v for k, v in data.items() if k in DISC_FIELDS})
+        d = self._clean_disc(merged)
+        if not d["title"]:
+            raise ValueError("A title is required")
+        sets = ",".join("%s=?" % c for c in d) + ",updated_at=?"
+        try:
+            self._run("UPDATE discs SET %s WHERE id=?" % sets, list(d.values()) + [now(), disc_id])
+        except sqlite3.IntegrityError:
+            raise DuplicateError("Another disc already uses that UPC")
+        self._changed()
+        return self.get_disc(disc_id)
+
+    def delete_discs(self, ids):
+        ids = [int(i) for i in ids]
+        if not ids:
+            return 0
+        with self._lock:
+            cur = self.conn.execute("DELETE FROM discs WHERE id IN (%s)" % ",".join("?" * len(ids)), ids)
+        self._changed()
+        return cur.rowcount
+
+    def mark_exported(self, disc_id):
+        self._run("UPDATE discs SET exported_at=?,updated_at=? WHERE id=?", (now(), now(), disc_id))
+        self._changed()
+
+    def mark_ripped(self, disc_id, pending=""):
+        """MakeMKV finished. `pending` is the kept file that still has to go through HandBrake."""
+        self._run("UPDATE discs SET ripped_at=?,converted_at=NULL,pending_mkv=?,updated_at=? WHERE id=?",
+                  (now(), pending or "", now(), disc_id))
+        self._changed()
+
+    def mark_converted(self, disc_id, preset="", video=""):
+        self._run("UPDATE discs SET converted_at=?,pending_mkv='',convert_preset=?,video_path=?,subs_at=NULL,subs_note='',updated_at=? WHERE id=?",
+                  (now(), preset, video or "", now(), disc_id))
+        self._changed()
+
+    def mark_subs(self, disc_id, done, note=""):
+        self._run("UPDATE discs SET subs_at=?,subs_note=?,updated_at=? WHERE id=?",
+                  (now() if done else None, note or "", now(), disc_id))
+        self._changed()
+
+    def set_video_path(self, disc_id, path):
+        self._run("UPDATE discs SET video_path=? WHERE id=?", (path or "", disc_id))
+
+    def waiting_for_subs(self):
+        return self._all("SELECT id,title,year FROM discs WHERE converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie' ORDER BY converted_at")
+
+    def clear_pending(self, disc_id):
+        self._run("UPDATE discs SET ripped_at=NULL,pending_mkv='',updated_at=? WHERE id=?", (now(), disc_id))
+        self._changed()
+
+    def waiting_for_convert(self):
+        return self._all("SELECT id,title,year,pending_mkv,ripped_at FROM discs "
+                         "WHERE ripped_at IS NOT NULL AND converted_at IS NULL ORDER BY ripped_at")
+
+    def set_jellyfin_flags(self, present):
+        """present: set of (kind, tmdb_id) that Jellyfin already has."""
+        with self._lock:
+            rows = self.conn.execute("SELECT id,kind,tmdb_id,in_jellyfin FROM discs").fetchall()
+            for r in rows:
+                flag = 1 if (r["kind"], r["tmdb_id"]) in present else 0
+                if flag != r["in_jellyfin"]:
+                    self.conn.execute("UPDATE discs SET in_jellyfin=? WHERE id=?", (flag, r["id"]))
+
+    def list_discs(self, q="", kind="", flag="", sort="created_at", order="desc", limit=50, offset=0):
+        where, params = [], []
+        if q:
+            like = _like(q)
+            where.append("(" + " OR ".join(
+                "%s LIKE ? ESCAPE '\\'" % c for c in ("title", "upc", "genres", "director", "cast_names", "plot", "year", "notes")) + ")")
+            params += [like] * 8
+        if kind in ("movie", "tv"):
+            where.append("kind=?")
+            params.append(kind)
+        if flag == "not_exported":
+            where.append("exported_at IS NULL")
+        elif flag == "exported":
+            where.append("exported_at IS NOT NULL")
+        elif flag == "not_in_jellyfin":
+            where.append("in_jellyfin=0")
+        elif flag == "in_jellyfin":
+            where.append("in_jellyfin=1")
+        elif flag == "no_match":
+            where.append("tmdb_id IS NULL")
+        elif flag == "scanned":
+            where.append("origin!='jellyfin'")
+        elif flag == "not_ripped":
+            where.append("origin!='jellyfin' AND kind='movie' AND ripped_at IS NULL")
+        elif flag == "not_converted":
+            where.append("ripped_at IS NOT NULL AND converted_at IS NULL")
+        elif flag == "ready":
+            where.append("converted_at IS NOT NULL")
+        elif flag == "needs_subs":
+            where.append("converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie'")
+        elif flag == "has_subs":
+            where.append("subs_at IS NOT NULL")
+        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        col = SORTS.get(sort, SORTS["created_at"])
+        direction = "ASC" if str(order).lower() == "asc" else "DESC"
+        total = self._one("SELECT COUNT(*) AS n FROM discs" + clause, params)["n"]
+        rows = self._all(
+            "SELECT * FROM discs%s ORDER BY %s %s, id DESC LIMIT ? OFFSET ?" % (clause, col, direction),
+            params + [max(1, min(int(limit), 500)), max(0, int(offset))])
+        return rows, total
+
+    def all_discs(self):
+        return self._all("SELECT * FROM discs ORDER BY title COLLATE NOCASE, id")
+
+    def stats(self):
+        r = self._one(
+            "SELECT COUNT(*) AS total, "
+            "SUM(exported_at IS NOT NULL) AS exported, "
+            "SUM(in_jellyfin=1) AS in_jellyfin, SUM(ripped_at IS NOT NULL) AS ripped, "
+            "SUM(tmdb_id IS NULL) AS no_match, "
+            "SUM(origin!='jellyfin') AS scanned, "
+            "SUM(origin!='jellyfin' AND kind='movie' AND ripped_at IS NULL) AS not_ripped, "
+            "SUM(ripped_at IS NOT NULL AND converted_at IS NULL) AS not_converted, "
+            "SUM(converted_at IS NOT NULL) AS ready, "
+            "SUM(converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie') AS needs_subs, "
+            "SUM(converted_at IS NOT NULL AND in_jellyfin=1) AS ready_confirmed FROM discs")
+        return {k: int(v or 0) for k, v in r.items()}
+
+    # -- scans --------------------------------------------------------------
+    @staticmethod
+    def _scan(row):
+        if row:
+            try:
+                row["candidates"] = json.loads(row["candidates"] or "[]")
+            except ValueError:
+                row["candidates"] = []
+        return row
+
+    def add_scan(self, upc, kind, status="queued", message="", disc_id=None):
+        ts = now()
+        cur = self._run(
+            "INSERT INTO scans(upc,kind,status,message,disc_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+            (upc, "tv" if kind == "tv" else "movie", status, message, disc_id, ts, ts))
+        return self.get_scan(cur.lastrowid)
+
+    def get_scan(self, scan_id):
+        return self._scan(self._one("SELECT * FROM scans WHERE id=?", (scan_id,)))
+
+    def update_scan(self, scan_id, **fields):
+        allowed = {"status", "raw_title", "message", "candidates", "disc_id", "attempts", "kind"}
+        sets, params = [], []
+        for k, v in fields.items():
+            if k not in allowed:
+                continue
+            if k == "candidates":
+                v = json.dumps(v)
+            sets.append("%s=?" % k)
+            params.append(v)
+        if sets:
+            self._run("UPDATE scans SET %s,updated_at=? WHERE id=?" % ",".join(sets), params + [now(), scan_id])
+        return self.get_scan(scan_id)
+
+    def list_scans(self, statuses=None, limit=100):
+        limit = max(1, min(int(limit), 500))
+        if statuses:
+            rows = self._all(
+                "SELECT * FROM scans WHERE status IN (%s) ORDER BY id DESC LIMIT ?" % ",".join("?" * len(statuses)),
+                list(statuses) + [limit])
+        else:
+            rows = self._all("SELECT * FROM scans WHERE status!='dismissed' ORDER BY id DESC LIMIT ?", (limit,))
+        return [self._scan(r) for r in rows]
+
+    def scan_counts(self):
+        rows = self._all("SELECT status, COUNT(*) AS n FROM scans GROUP BY status")
+        return {r["status"]: r["n"] for r in rows}
+
+    def find_open_scan(self, upc):
+        return self._scan(self._one(
+            "SELECT * FROM scans WHERE upc=? AND status IN ('queued','working','review','failed') ORDER BY id DESC LIMIT 1", (upc,)))
+
+    def pending_scan_ids(self):
+        return [r["id"] for r in self._all("SELECT id FROM scans WHERE status IN ('queued','working') ORDER BY id")]
+
+    # -- upc cache ------------------------------------------------------------
+    def cache_get(self, upc):
+        row = self._one("SELECT payload FROM upc_cache WHERE upc=?", (upc,))
+        return json.loads(row["payload"]) if row else None
+
+    def cache_put(self, upc, payload):
+        self._run("INSERT OR REPLACE INTO upc_cache(upc,payload,created_at) VALUES(?,?,?)",
+                  (upc, json.dumps(payload), now()))
+
+    # -- backup / restore -----------------------------------------------------
+    def backup_to(self, path):
+        dst = sqlite3.connect(path)
+        try:
+            with self._lock:
+                self.conn.backup(dst)
+        finally:
+            dst.close()
+
+    def restore_from(self, path):
+        src = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        try:
+            src.execute("SELECT COUNT(*) FROM discs").fetchone()
+            with self._lock:
+                src.backup(self.conn)
+                self._migrate()
+        finally:
+            src.close()
+        self._changed()

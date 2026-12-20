@@ -1,0 +1,613 @@
+"""Disc ripping: a thin, careful wrapper around MakeMKV (makemkvcon) and HandBrakeCLI.
+
+Nothing here is bundled or linked; the two programs are found on the PATH (or at a path from
+Settings) and run as separate processes with argument lists (never through a shell).
+Flow for one movie: read titles -> rip the main feature to a staging folder -> optionally
+encode it with a HandBrake preset -> write the .nfo/poster and move the video into the
+Jellyfin movies folder, under the folder name the catalog already uses.
+"""
+import csv
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from .jellyfin import ExportError, root_for
+
+log = logging.getLogger("shelf2server.rip")
+
+# Used when HandBrakeCLI cannot list its presets; these ship with HandBrake 1.x.
+FALLBACK_PRESETS = ["Fast 1080p30", "Fast 720p30", "Fast 480p30", "HQ 1080p30 Surround",
+                    "Super HQ 1080p30 Surround", "Very Fast 1080p30", "H.265 MKV 1080p30"]
+# The presets most people want, in the order shown. (HandBrake name, short label, one-line hint.)
+POPULAR = [
+    ("Fast 1080p30", "Fast", "Good quality, quick, small files. The best everyday choice."),
+    ("HQ 1080p30 Surround", "High quality", "Better quality and keeps surround sound."),
+    ("Super HQ 1080p30 Surround", "Best quality", "Highest quality, slowest, largest files."),
+    ("H.265 MKV 1080p30", "Smallest (HEVC)", "Smaller files, slower. Needs a player that handles HEVC."),
+    ("Fast 720p30", "Smaller", "Lower resolution, smaller files."),
+    ("Fast 480p30", "DVD size", "Tiny files, standard definition."),
+    ("Very Fast 1080p30", "Fastest", "Quickest encode, larger files."),
+]
+PRESET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 .+&'()_,/\-]{0,79}$")
+PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+PROBLEM_RE = re.compile(r"fail|error|cannot|can't|unable|no disc|insufficient|expired|denied", re.I)
+VIDEO_EXT = (".mkv", ".mp4", ".m4v")
+ACTIVE = ("starting", "scanning", "ripping", "encoding", "moving", "subtitles")
+
+
+class RipError(Exception):
+    pass
+
+
+class _Cancelled(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- pure helpers
+def find_tool(configured, *names):
+    """Path of an executable: the configured one if given, else the first name on PATH."""
+    if configured:
+        path = os.path.expanduser(configured)
+        return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def parse_line(line):
+    """Split one makemkvcon --robot line into (TAG, [fields]). Fields are quoted, backslash-escaped CSV."""
+    tag, sep, rest = line.rstrip("\r\n").partition(":")
+    if not sep:
+        return None, []
+    try:
+        row = next(csv.reader([rest], quotechar='"', escapechar="\\"), [])
+    except csv.Error:
+        row = rest.split(",")
+    return tag, row
+
+
+def parse_duration(text):
+    parts = (text or "").strip().split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0
+    secs = 0
+    for n in nums:
+        secs = secs * 60 + n
+    return secs
+
+
+def parse_drives(lines):
+    """DRV:index,visible,enabled,flags,"drive name","disc name","device" -> drives that exist."""
+    out = []
+    for line in lines:
+        tag, f = parse_line(line)
+        if tag != "DRV" or len(f) < 6:
+            continue
+        try:
+            index, visible = int(f[0]), int(f[1])
+        except ValueError:
+            continue
+        name, disc = f[4].strip(), f[5].strip()
+        if not name:
+            continue  # unused slot
+        out.append({"index": index, "name": name, "disc": disc,
+                    "device": f[6].strip() if len(f) > 6 else "", "present": visible == 2 or bool(disc)})
+    return out
+
+
+def parse_titles(lines):
+    """CINFO/TINFO lines -> {"disc_name", "titles": [...], "main": longest title or None}."""
+    disc_name, titles = "", {}
+    for line in lines:
+        tag, f = parse_line(line)
+        try:
+            if tag == "CINFO" and len(f) >= 3 and int(f[0]) in (2, 32) and f[2]:
+                if int(f[0]) == 2 or not disc_name:
+                    disc_name = f[2]
+            elif tag == "TINFO" and len(f) >= 4:
+                t = titles.setdefault(int(f[0]), {"id": int(f[0]), "name": "", "chapters": 0, "duration": "",
+                                                  "seconds": 0, "size": 0, "size_text": "", "file": ""})
+                aid, val = int(f[1]), f[3]
+                if aid == 2:
+                    t["name"] = val
+                elif aid == 8 and val.isdigit():
+                    t["chapters"] = int(val)
+                elif aid == 9:
+                    t["duration"], t["seconds"] = val, parse_duration(val)
+                elif aid == 10:
+                    t["size_text"] = val
+                elif aid == 11 and val.isdigit():
+                    t["size"] = int(val)
+                elif aid == 27:
+                    t["file"] = val
+        except ValueError:
+            continue
+    rows = sorted((t for t in titles.values() if t["seconds"] > 0), key=lambda t: t["id"])
+    main = max(rows, key=lambda t: (t["seconds"], t["size"]), default=None)
+    return {"disc_name": disc_name, "titles": rows, "main": main["id"] if main else None}
+
+
+def parse_presets(text):
+    """HandBrakeCLI --preset-list: categories end in '/', preset names are indented 4 spaces."""
+    names = []
+    for line in (text or "").splitlines():
+        m = re.match(r"^ {4}(\S.*?)\s*$", line.replace("\t", "    "))
+        if m and not line.startswith(" " * 5) and not m.group(1).endswith("/"):
+            names.append(m.group(1))
+    return names
+
+
+def parse_custom_args(text):
+    """The user's own HandBrakeCLI options (everything except input and output, which the app supplies).
+    Returns (argument list, output extension). Run without a shell, so quoting is the only syntax."""
+    text = (text or "").strip()
+    if not text:
+        raise RipError("Type your HandBrake options first, or pick a preset")
+    if len(text) > 1500:
+        raise RipError("That command is too long")
+    try:
+        args = shlex.split(text)
+    except ValueError:
+        raise RipError("Could not read the command: check for a missing quote")
+    if args and os.path.basename(args[0]).lower().startswith("handbrakecli"):
+        args = args[1:]
+    if not args or len(args) > 80:
+        raise RipError("Type your HandBrake options first, or pick a preset")
+    for a in args:
+        if a in ("--input", "--output") or a.startswith(("--input=", "--output=")) or re.match(r"^-[io]", a):
+            raise RipError("Leave out -i and -o: the app adds the input and output files itself")
+        if "\x00" in a:
+            raise RipError("That command contains an invalid character")
+    fmt = None
+    for n, a in enumerate(args):
+        if a in ("-f", "--format") and n + 1 < len(args):
+            fmt = args[n + 1]
+        elif a.startswith("--format="):
+            fmt = a.split("=", 1)[1]
+    ext = ".mp4" if fmt and "mp4" in fmt.lower() else ".mkv"
+    if fmt is None:
+        args = args + ["-f", "av_mkv"]
+    return args, ext
+
+
+def _records(stream):
+    """Yield text records split on \\r or \\n (HandBrake redraws its progress line with \\r)."""
+    fd, buf = stream.fileno(), b""
+    while True:
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            break
+        buf += chunk
+        while True:
+            m = re.search(rb"[\r\n]", buf)
+            if not m:
+                break
+            line, buf = buf[:m.start()], buf[m.end():]
+            if line.strip():
+                yield line.decode("utf-8", "replace")
+    if buf.strip():
+        yield buf.decode("utf-8", "replace")
+
+
+def _capture(cmd, timeout):
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                             timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RipError("%s did not answer in %d seconds" % (os.path.basename(cmd[0]), timeout))
+    except OSError as exc:
+        raise RipError("Could not run %s (%s)" % (cmd[0], exc.strerror or exc))
+    return res.stdout.decode("utf-8", "replace").splitlines()
+
+
+# ---------------------------------------------------------------- the service
+class RipService:
+    """One job at a time: rip a disc with MakeMKV, convert with HandBrake, file it into the library.
+    The ripped MKV is always kept on disk (in <staging>/pending) until the final file is in place, so a
+    failed or cancelled conversion never costs you the rip."""
+
+    def __init__(self, app):
+        self.app = app
+        self.lock = threading.Lock()
+        self.job = None
+        self.history = []
+        self._proc = None
+        self._cancel = False
+        self._counter = 0
+        self._stage_dir = None
+        # Leftovers from a crash or restart, in our own default staging folder only (never pending/originals).
+        default = Path(app.data_dir) / "rips"
+        if default.is_dir():
+            for d in default.glob("job-*"):
+                shutil.rmtree(d, ignore_errors=True)
+
+    # -- tools -----------------------------------------------------------------
+    def tools(self):
+        cfg = self.app.config
+        return {"makemkv": find_tool(cfg.get("makemkvcon_path"), "makemkvcon"),
+                "handbrake": find_tool(cfg.get("handbrake_path"), "HandBrakeCLI")}
+
+    def tools_public(self):
+        t = self.tools()
+        return {"makemkv": bool(t["makemkv"]), "handbrake": bool(t["handbrake"]),
+                "makemkv_path": t["makemkv"] or "", "handbrake_path": t["handbrake"] or ""}
+
+    def _need_makemkv(self):
+        path = self.tools()["makemkv"]
+        if not path:
+            raise RipError("MakeMKV (makemkvcon) was not found. Install it, or set its path in Settings.")
+        return path
+
+    # -- queries ---------------------------------------------------------------------
+    def drives(self):
+        mk = self._need_makemkv()
+        return parse_drives(_capture([mk, "-r", "--cache=1", "info", "disc:9999"], 90))
+
+    def titles(self, drive):
+        mk = self._need_makemkv()
+        lines = _capture([mk, "-r", "--cache=1", "info", "disc:%d" % _int(drive, 0, 99, "drive")], 300)
+        info = parse_titles(lines)
+        if not info["titles"]:
+            hint = next((p for p in reversed(lines) if p.startswith("MSG:") and PROBLEM_RE.search(p)), "")
+            msg = parse_line(hint)[1][3] if hint and len(parse_line(hint)[1]) > 3 else ""
+            raise RipError("No titles found on that drive. Is a disc inserted?" + (" MakeMKV said: " + msg if msg else ""))
+        return info
+
+    def presets(self):
+        hb = self.tools()["handbrake"]
+        if not hb:
+            return []
+        try:
+            names = parse_presets("\n".join(_capture([hb, "--preset-list"], 20)))
+        except RipError:
+            names = []
+        return names or list(FALLBACK_PRESETS)
+
+    def popular_presets(self, names=None):
+        names = self.presets() if names is None else names
+        return [{"name": n, "label": label, "hint": hint} for n, label, hint in POPULAR if n in names]
+
+    def waiting(self):
+        out = []
+        for d in self.app.db.waiting_for_convert():
+            out.append({"id": d["id"], "title": d["title"], "year": d["year"], "ripped_at": d["ripped_at"],
+                        "file_exists": bool(d["pending_mkv"]) and os.path.isfile(d["pending_mkv"])})
+        return out
+
+    # -- paths ---------------------------------------------------------------------------
+    def _staging_root(self):
+        configured = self.app.config.get("rip_staging_dir")
+        return Path(configured) if configured else Path(self.app.data_dir) / "rips"
+
+    def _originals_dir(self):
+        configured = self.app.config.get("rip_originals_dir")
+        return Path(configured) if configured else self._staging_root() / "originals"
+
+    # -- job control ---------------------------------------------------------------------
+    def status(self):
+        with self.lock:
+            job = dict(self.job) if self.job else None
+            history = [dict(j) for j in self.history[-8:]][::-1]
+        return {"tools": self.tools_public(), "job": job, "history": history, "waiting": self.waiting(),
+                "defaults": {"remux_only": self.app.config.get("rip_remux_only"),
+                             "preset": self.app.config.get("rip_preset"),
+                             "drive": self.app.config.get("rip_drive"),
+                             "custom_args": self.app.config.get("rip_custom_args")}}
+
+    def _common_checks(self, disc, remux, preset, custom=None):
+        cfg = self.app.config
+        if not disc:
+            raise RipError("That disc is not in your library")
+        if disc["kind"] != "movie":
+            raise RipError("Only movies can be ripped in this version")
+        if not disc.get("folder"):
+            raise RipError("This disc has no title to build a folder name from")
+        preset = (preset or cfg.get("rip_preset") or "").strip()
+        if not remux:
+            if not self.tools()["handbrake"]:
+                raise RipError("HandBrakeCLI was not found. Install it, or choose to keep the MKV as ripped.")
+            if custom is not None:
+                parse_custom_args(custom)
+            elif not PRESET_RE.match(preset):
+                raise RipError("Choose a HandBrake preset first")
+        try:
+            root = root_for(cfg, "movie")
+        except ExportError as exc:
+            raise RipError(str(exc))
+        base = re.sub(r"\s*\[tmdbid-\d+\]$", "", disc["folder"])
+        dest_dir = (root / disc["folder"]).resolve()
+        if dest_dir.parent != root.resolve():
+            raise RipError("Refusing to write outside the library folder")
+        for ext in VIDEO_EXT:
+            if (dest_dir / (base + ext)).exists():
+                raise RipError("%s already has a video file in your library" % disc["title"])
+        return preset, root, base
+
+    def _remember_custom(self, custom):
+        if custom is not None:
+            self.app.config.update({"rip_custom_args": custom.strip()})
+
+    def _new_job(self, mode, disc, **kw):
+        with self.lock:
+            if self.job and self.job["status"] in ACTIVE:
+                raise RipError("A job is already running. Cancel it or wait for it to finish.")
+            self._counter += 1
+            self._cancel = False
+            self.job = dict({"id": self._counter, "mode": mode, "status": "starting", "stage": "Starting", "percent": 0.0,
+                             "message": "", "disc_id": disc["id"], "disc_title": disc["title"], "drive": 0,
+                             "title_id": None, "remux": False, "preset": "", "custom_args": "", "keep_original": False, "ripped": False,
+                             "started_at": time.time(), "finished_at": None, "output": "", "error": "", "subs": "", "subs_note": ""}, **kw)
+            return self.job
+
+    def start(self, disc_id, drive=None, title=None, remux=None, preset=None, keep_original=False, custom_args=None):
+        cfg = self.app.config
+        mk = self._need_makemkv()
+        disc = self.app.db.get_disc(int(disc_id))
+        remux = cfg.get("rip_remux_only") if remux is None else bool(remux)
+        custom = custom_args if (custom_args and not remux) else None
+        preset, root, base = self._common_checks(disc, remux, preset, custom)
+        if disc["ripped_at"] and not disc["converted_at"]:
+            if disc["pending_mkv"] and os.path.isfile(disc["pending_mkv"]):
+                raise RipError("%s is already ripped and waiting for conversion. Use Convert now instead of ripping again." % disc["title"])
+            self.app.db.clear_pending(disc["id"])     # the kept file is gone; start over
+            disc = self.app.db.get_disc(disc["id"])
+        drive = _int(cfg.get("rip_drive") if drive in (None, "") else drive, 0, 99, "drive")
+        title = None if title in (None, "") else _int(title, 0, 999, "title")
+        job = self._new_job("rip", disc, drive=drive, title_id=title, remux=remux,
+                            preset="" if (remux or custom) else preset, custom_args=custom or "",
+                            keep_original=bool(keep_original) and not remux)
+        self._remember_custom(custom)
+        threading.Thread(target=self._run, args=(job, disc, mk, base), daemon=True, name="rip").start()
+        return dict(job)
+
+    def convert(self, disc_id, preset=None, keep_original=False, custom_args=None):
+        """Run HandBrake on a ripped MKV that is waiting in the pending folder."""
+        disc = self.app.db.get_disc(int(disc_id))
+        if not disc or not disc["ripped_at"] or disc["converted_at"]:
+            raise RipError("That movie is not waiting for conversion")
+        if not disc["pending_mkv"] or not os.path.isfile(disc["pending_mkv"]):
+            raise RipError("The ripped file is no longer on disk (%s). Rip the disc again." % (disc["pending_mkv"] or "unknown location"))
+        custom = custom_args or None
+        preset, root, base = self._common_checks(disc, False, preset, custom)
+        job = self._new_job("convert", disc, preset="" if custom else preset, custom_args=custom or "",
+                            keep_original=bool(keep_original))
+        self._remember_custom(custom)
+        threading.Thread(target=self._run, args=(job, disc, None, base), daemon=True, name="convert").start()
+        return dict(job)
+
+    def cancel(self):
+        with self.lock:
+            if not self.job or self.job["status"] not in ACTIVE:
+                return False
+            self._cancel = True
+            self.app.subs.cancel()
+            if self._proc:
+                try:
+                    self._proc.terminate()
+                except OSError:
+                    pass
+        return True
+
+    def wait(self, timeout=60):
+        """Block until the current job is over (used by tests)."""
+        end = time.time() + timeout
+        while time.time() < end:
+            with self.lock:
+                if not self.job or self.job["status"] not in ACTIVE:
+                    return dict(self.job) if self.job else None
+            time.sleep(0.02)
+        raise RipError("timed out waiting for the job")
+
+    # -- the worker --------------------------------------------------------------------------
+    def _set(self, job, **kw):
+        with self.lock:
+            job.update(kw)
+
+    def _check_cancel(self):
+        if self._cancel:
+            raise _Cancelled()
+
+    def _run(self, job, disc, mk, base):
+        try:
+            self._work(job, disc, mk, base)
+            self._set(job, status="done", stage="Done", percent=100.0, message="Ready in your Jellyfin folder")
+        except _Cancelled:
+            self._set(job, status="cancelled", stage="Cancelled", message=self._kept_note(job, "Cancelled."))
+        except (RipError, ExportError) as exc:
+            msg = self._kept_note(job, str(exc))
+            self._set(job, status="failed", stage="Failed", error=msg, message=msg)
+        except OSError as exc:
+            msg = self._kept_note(job, "%s" % (exc.strerror or exc))
+            self._set(job, status="failed", stage="Failed", error=msg, message=msg)
+        except Exception:
+            log.exception("rip job crashed")
+            msg = self._kept_note(job, "Unexpected error (see the log).")
+            self._set(job, status="failed", stage="Failed", error=msg, message=msg)
+        finally:
+            self._cleanup()
+            self._set(job, finished_at=time.time())
+            with self.lock:
+                self.history.append(dict(job))
+                self.history = self.history[-20:]
+
+    @staticmethod
+    def _kept_note(job, msg):
+        if job.get("ripped") and not job.get("output"):
+            return msg + " The ripped movie is kept safe and is waiting for conversion; use Convert now when ready."
+        return msg
+
+    def _cleanup(self):
+        d, self._stage_dir = self._stage_dir, None
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def _stage(self, job):
+        stage = self._staging_root() / ("job-%d" % job["id"])
+        stage.mkdir(parents=True, exist_ok=True)
+        self._stage_dir = stage
+        return stage
+
+    def _work(self, job, disc, mk, base):
+        if job["mode"] == "rip":
+            video = self._rip(job, disc, mk, base)
+            weight = 100.0 if job["remux"] else 45.0
+        else:
+            video, weight = Path(disc["pending_mkv"]), 0.0
+            self._stage(job)
+        self._finish(job, disc, base, video, weight)
+
+    def _rip(self, job, disc, mk, base):
+        self._set(job, status="scanning", stage="Reading disc", message="Reading titles from the disc")
+        info = self.titles(job["drive"])
+        wanted = job["title_id"] if job["title_id"] is not None else info["main"]
+        chosen = next((t for t in info["titles"] if t["id"] == wanted), None)
+        if not chosen:
+            raise RipError("Title %s is not on this disc" % wanted)
+        self._set(job, title_id=chosen["id"], message="Title %d, %s (%s)" % (
+            chosen["id"], chosen["duration"], chosen["size_text"] or "size unknown"))
+        self._check_cancel()
+
+        stage = self._stage(job)
+        need = int(chosen["size"] * (1.1 if job["remux"] else 2.0))
+        free = shutil.disk_usage(stage).free
+        if chosen["size"] and free < need:
+            raise RipError("Not enough free space in %s: need about %.1f GB, have %.1f GB. "
+                           "Change the staging folder in Settings." % (stage.parent, need / 1e9, free / 1e9))
+
+        weight = 100.0 if job["remux"] else 45.0
+        self._set(job, status="ripping", stage="Ripping with MakeMKV", percent=0.0)
+        problems = deque(maxlen=3)
+
+        def on_mk(line):
+            tag, f = parse_line(line)
+            if tag == "PRGV" and len(f) >= 3:
+                try:
+                    total, mx = int(f[1]), int(f[2])
+                    if mx > 0:
+                        self._set(job, percent=round(min(100.0, total * 100.0 / mx) * weight / 100.0, 1))
+                except ValueError:
+                    pass
+            elif tag in ("PRGC", "PRGT") and len(f) >= 3 and f[2]:
+                self._set(job, message=f[2][:120])
+            elif tag == "MSG" and len(f) >= 4 and PROBLEM_RE.search(f[3]):
+                problems.append(f[3])
+
+        rc, tail = self._exec(job, [mk, "-r", "--cache=256", "--progress=-same", "mkv",
+                                    "disc:%d" % job["drive"], str(chosen["id"]), str(stage)], on_mk)
+        ripped = sorted((p for p in stage.glob("*.mkv")), key=lambda p: p.stat().st_size, reverse=True)
+        if rc != 0 or not ripped:
+            why = "; ".join(problems) or (tail[-1] if tail else "no output")
+            raise RipError("MakeMKV did not produce a file (%s)" % why[:300])
+        # The rip is the expensive part: park it in the pending folder right away and record it.
+        pending_dir = self._staging_root() / "pending"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        pend = pending_dir / ("%d - %s.mkv" % (disc["id"], base))
+        shutil.move(str(ripped[0]), str(pend))
+        self.app.db.mark_ripped(disc["id"], str(pend))
+        self._set(job, ripped=True)
+        return pend
+
+    def _finish(self, job, disc, base, pend, weight):
+        out_src, ext = pend, ".mkv"
+        if not job["remux"]:
+            self._check_cancel()
+            hb = self.tools()["handbrake"]
+            stage = self._stage_dir
+            if job["custom_args"]:
+                extra, ext = parse_custom_args(job["custom_args"])
+            else:
+                extra, ext = ["--preset", job["preset"], "-f", "av_mkv"], ".mkv"
+            out = stage / ("encoded" + ext)
+            free = shutil.disk_usage(stage).free
+            size = pend.stat().st_size
+            if size and free < int(size * 0.8):
+                raise RipError("Not enough free space in %s to convert (need about %.1f GB)." % (stage.parent, size * 0.8 / 1e9))
+            self._set(job, status="encoding", stage="Converting with HandBrake", percent=weight, message="Starting")
+
+            def on_hb(line):
+                if line.startswith("Encoding:"):
+                    m = PCT_RE.search(line)
+                    if m:
+                        self._set(job, percent=round(weight + float(m.group(1)) * (100.0 - weight) / 100.0, 1), message=line[:120])
+
+            rc, tail = self._exec(job, [hb, "-i", str(pend), "-o", str(out)] + extra, on_hb)
+            if rc != 0 or not out.exists() or out.stat().st_size == 0:
+                raise RipError("HandBrake failed: %s." % ((tail[-1] if tail else "no output")[:300]))
+            out_src = out
+
+        self._check_cancel()
+        self._set(job, status="moving", stage="Adding to Jellyfin folder", message="Copying into place")
+        res = self.app.export_one(disc)          # folder + movie.nfo + poster.jpg, never overwrites
+        dest_dir = Path(res["path"])
+        final = dest_dir / (base + ext)
+        if any((dest_dir / (base + e)).exists() for e in VIDEO_EXT):
+            raise RipError("A video file for this movie appeared in the library meanwhile; left it alone")
+        part = dest_dir / (base + ext + ".part")
+        shutil.move(str(out_src), str(part))
+        os.replace(part, final)
+        self._set(job, output=str(final))
+        self.app.db.mark_converted(disc["id"], "remux" if job["remux"] else (job["preset"] or "custom"), str(final))
+        if not job["remux"] and pend.exists():
+            if job["keep_original"]:
+                keep = self._originals_dir()
+                keep.mkdir(parents=True, exist_ok=True)
+                target = keep / (base + ".mkv")
+                n = 1
+                while target.exists():
+                    n += 1
+                    target = keep / ("%s (%d).mkv" % (base, n))
+                shutil.move(str(pend), str(target))
+                self._set(job, original=str(target))
+            else:
+                pend.unlink()
+        if self.app.config.get("subs_auto") and self.app.subs.available():
+            self._set(job, status="subtitles", stage="Extracting English subtitles", message="Looking for an English subtitle track", percent=100.0)
+            state, note = self.app.subs.run_for_disc(disc["id"], str(final))
+            self._set(job, subs=state, subs_note=note)
+
+    def _exec(self, job, cmd, on_line):
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        except OSError as exc:
+            raise RipError("Could not run %s (%s)" % (os.path.basename(cmd[0]), exc.strerror or exc))
+        with self.lock:
+            self._proc = proc
+        if self._cancel:
+            proc.terminate()
+        tail = deque(maxlen=12)
+        try:
+            for line in _records(proc.stdout):
+                on_line(line)
+                tail.append(line)
+        finally:
+            proc.stdout.close()
+            try:
+                rc = proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+            with self.lock:
+                self._proc = None
+        self._check_cancel()
+        return rc, list(tail)
+
+
+def _int(value, lo, hi, label):
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise RipError("Invalid %s" % label)
+    if not lo <= n <= hi:
+        raise RipError("Invalid %s" % label)
+    return n

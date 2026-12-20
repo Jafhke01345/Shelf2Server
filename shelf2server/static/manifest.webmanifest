@@ -1,0 +1,10 @@
+{
+  "name": "Shelf2Server",
+  "short_name": "Shelf2Server",
+  "description": "Scan, rip and catalog your DVDs for Jellyfin.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#050b18",
+  "theme_color": "#071122",
+  "icons": [{"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
+}

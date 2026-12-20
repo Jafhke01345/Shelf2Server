@@ -1,0 +1,312 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DVD UPC Lookup for Jellyfin</title>
+<style>
+:root{--bg:#14161a;--card:#1d2026;--line:#2c313a;--tx:#e8eaed;--mut:#9aa1ad;--ac:#7c6cf0;--ok:#4cc38a;--bad:#ef6b6b}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--tx);padding:24px}
+.wrap{max-width:1100px;margin:0 auto}
+h1{margin:0 0 4px;font-size:24px}
+.sub{color:var(--mut);margin:0 0 20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:16px}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+input,select,textarea,button{font:inherit;color:var(--tx);background:#12141a;border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+input:focus,select:focus,textarea:focus{outline:2px solid var(--ac);border-color:transparent}
+#upc{flex:1;min-width:220px;font-size:20px;letter-spacing:2px}
+button{cursor:pointer;background:var(--ac);border-color:var(--ac);color:#fff;font-weight:600}
+button.sec{background:transparent;border-color:var(--line);color:var(--tx);font-weight:400}
+button.sm{padding:5px 9px;font-size:13px}
+button:disabled{opacity:.5;cursor:wait}
+label{display:block;color:var(--mut);font-size:12px;margin:10px 0 3px}
+.grid{display:grid;grid-template-columns:140px 1fr;gap:18px}
+.poster{width:140px;height:210px;border-radius:8px;background:#0e1014;object-fit:cover;border:1px solid var(--line)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px 14px}
+.full{grid-column:1/-1}
+.msg{margin:10px 0 0;font-size:14px}
+.msg.ok{color:var(--ok)}.msg.bad{color:var(--bad)}.msg.mut{color:var(--mut)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--mut);font-weight:500;font-size:12px}
+details summary{cursor:pointer;color:var(--mut)}
+.folder{font-family:ui-monospace,Consolas,monospace;background:#0e1014;padding:8px 10px;border-radius:8px;display:block;word-break:break-all}
+a{color:#a99fff}
+@media(max-width:640px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>DVD UPC Lookup</h1>
+<p class="sub">Scan or type a UPC, and the title, year, plot and Jellyfin folder name fill in. Run server.py, then open this page at localhost:8000 (it needs internet).</p>
+
+<div class="card">
+  <form id="f" class="row">
+    <input id="upc" inputmode="numeric" autocomplete="off" placeholder="UPC (a barcode scanner works too)" autofocus>
+    <select id="kind"><option value="movie">Movie</option><option value="tv">TV show</option></select>
+    <button id="go">Look up</button>
+  </form>
+  <div id="msg" class="msg mut"></div>
+</div>
+
+<div class="card" id="result" hidden>
+  <div class="grid">
+    <img id="poster" class="poster" alt="">
+    <div>
+      <div class="two">
+        <div class="full"><label>Title (edit if wrong)</label><input id="title" style="width:100%"></div>
+        <div><label>Year</label><input id="year" style="width:100%"></div>
+        <div><label>TMDB ID</label><input id="tmdb" style="width:100%"></div>
+        <div><label>Runtime</label><input id="runtime" style="width:100%"></div>
+        <div><label>Genres</label><input id="genres" style="width:100%"></div>
+        <div><label>Rating</label><input id="rating" style="width:100%"></div>
+        <div><label>Director / Creator</label><input id="director" style="width:100%"></div>
+        <div class="full"><label>Cast</label><input id="cast" style="width:100%"></div>
+        <div class="full"><label>Plot</label><textarea id="plot" rows="3" style="width:100%"></textarea></div>
+        <div class="full"><label>Jellyfin folder name</label><code class="folder" id="folder"></code></div>
+        <div class="full"><label>Disc info from the barcode database</label><div id="raw" class="sub" style="margin:0"></div></div>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="save">Add to my list</button>
+        <button class="sec" id="copyfolder">Copy folder name</button>
+        <button class="sec" id="alts">Not right? Show other matches</button>
+      </div>
+      <div id="altlist" style="margin-top:10px"></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <div class="row" style="justify-content:space-between">
+    <strong id="count">My list (0)</strong>
+    <div class="row"><button class="sec sm" id="csv">Download CSV</button><button class="sec sm" id="imp">Import CSV</button><input type="file" id="impfile" accept=".csv,text/csv" hidden><button class="sec sm" id="copycsv">Copy as text</button><button class="sec sm" id="clear">Clear list</button></div>
+  </div>
+  <table><thead><tr><th>UPC</th><th>Jellyfin folder</th><th>Genres</th><th>Runtime</th><th></th></tr></thead><tbody id="rows"></tbody></table>
+</div>
+
+<div class="card">
+  <details>
+    <summary>Settings: TMDB key (recommended, free)</summary>
+    <p class="sub">The barcode database only knows the retail title (something like "Shrek 2 (Widescreen)"). A free TMDB key lets the tool match it to the real movie and fill in year, plot, cast and so on. Get one at <a href="https://www.themoviedb.org/settings/api" target="_blank" rel="noopener">themoviedb.org/settings/api</a> and paste the "API Key" or "API Read Access Token" here. It is saved only in this browser.</p>
+    <div class="row"><input id="key" style="flex:1;min-width:240px" placeholder="TMDB API key or read access token"><button class="sec" id="savekey">Save key</button></div>
+  </details>
+</div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const store={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v):d}catch(e){return d}},set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch(e){}}};
+let list=store.get('dvdlist',[]), cur=null;
+
+function say(t,c){const m=$('msg');m.textContent=t;m.className='msg '+(c||'mut')}
+const NOISE="dvd|blu-?ray|4k|uhd|widescreen|full[ -]?(?:screen|frame)|ntsc|region\\s*\\d|subtitled|bilingual|special|deluxe|collector'?s|limited|ultimate|platinum|signature|anniversary|edition|version|extended|unrated|uncut|theatrical|director'?s cut|remastered|restored|digital copy|ultraviolet|combo|\\d+-?disc(?: set)?|\\d+(?:st|nd|rd|th)";
+const noiseG=new RegExp('\\b(?:'+NOISE+')\\b','gi'), noiseT=new RegExp('\\b(?:'+NOISE+'|ws|fs)\\b','i');
+function cleanTitle(t){
+  let year='';
+  t=t.replace(/[\(\[]\s*((?:19|20)\d{2})\s*[\)\]]/g,(m,y)=>{year=y;return ' '});
+  t=t.replace(/[\(\[][^\)\]]*[\)\]]/g,m=>noiseT.test(m)?' ':m);
+  t=t.replace(noiseG,' ').replace(/[\(\[]\s*[\)\]]/g,' ');
+  t=t.replace(/[\s\-–:,&\/+]+$/,'').replace(/^[\s\-–:,&\/+]+/,'').replace(/\s{2,}/g,' ').trim();
+  return {title:t,year};
+}
+function checkDigitOk(c){
+  if(![8,12,13].includes(c.length))return true;
+  const d=c.split('').map(Number),chk=d.pop();let sum=0;
+  for(let i=d.length-1,w=3;i>=0;i--,w=4-w)sum+=d[i]*w;
+  return (10-sum%10)%10===chk;
+}
+function safe(s){return s.replace(/[<>:"\/\\|?*]/g,'').replace(/\s+/g,' ').trim()}
+function folderName(){
+  const t=safe($('title').value), y=$('year').value.trim(), id=$('tmdb').value.trim();
+  $('folder').textContent=t?(t+(y?` (${y})`:'')+(id?` [tmdbid-${id}]`:'')):'';
+}
+function tmdbFetch(path,params){
+  const key=(store.get('tmdbkey','')||'').trim();
+  const u=new URL('https://api.themoviedb.org/3'+path);
+  const opt={};
+  if(key.length>40)opt.headers={Authorization:'Bearer '+key};else u.searchParams.set('api_key',key);
+  for(const k in params)u.searchParams.set(k,params[k]);
+  return fetch(u,opt).then(r=>{if(!r.ok)throw new Error('TMDB error '+r.status+(r.status===401?' (check your key)':''));return r.json()});
+}
+const HELPER_MSG='Cannot reach the helper. Run server.py (see instructions) and open the page at http://localhost:8000/DVD-UPC-Lookup.html';
+async function upcLookup(upc){
+  const cache=store.get('upccache',{});
+  if(cache[upc])return cache[upc];
+  const tries=[upc];
+  if(upc.length===12)tries.push('0'+upc);
+  if(upc.length===13&&upc[0]==='0')tries.push(upc.slice(1));
+  let lastErr='';
+  for(const code of tries){
+    let r,j={};
+    try{r=await fetch('/upc?upc='+encodeURIComponent(code))}catch(e){throw new Error(HELPER_MSG)}
+    try{j=await r.json()}catch(e){if(r.status===404)throw new Error(HELPER_MSG)}
+    if(r.status===429)throw new Error('The free barcode database is rate limiting you (roughly 6 lookups a minute and 100 a day). Wait a minute and try again, or type the title yourself.');
+    const it=(j.items||[])[0];
+    if(it){
+      const out={title:it.title||'',brand:it.brand||'',desc:it.description||'',img:(it.images||[])[0]||''};
+      cache[upc]=out;store.set('upccache',cache);
+      return out;
+    }
+    lastErr=j.message||j.error||(r.ok?'':'error '+r.status);
+  }
+  throw new Error('The barcode database has no entry for that UPC'+(lastErr?' ('+lastErr+')':'')+'. Type the title yourself, then click "Not right? Show other matches" to pull the details from TMDB.');
+}
+function fillBasic(info){
+  const ct=cleanTitle(info.title);$('title').value=ct.title;
+  ['year','tmdb','runtime','genres','rating','director','cast','plot'].forEach(i=>$(i).value='');$('year').value=ct.year;
+  $('poster').src=info.img||'';
+  $('raw').textContent=[info.title,info.brand&&('Brand: '+info.brand),info.desc].filter(Boolean).join(' | ');
+}
+async function fillFromTmdb(item,kind){
+  const d=await tmdbFetch('/'+kind+'/'+item.id,{append_to_response:kind==='movie'?'credits,release_dates':'credits,content_ratings'});
+  const date=kind==='movie'?d.release_date:d.first_air_date;
+  $('title').value=kind==='movie'?d.title:d.name;
+  $('year').value=(date||'').slice(0,4);
+  $('tmdb').value=d.id;
+  const rt=kind==='movie'?d.runtime:(d.episode_run_time||[])[0];
+  $('runtime').value=rt?rt+' min':'';
+  $('genres').value=(d.genres||[]).map(g=>g.name).join(', ');
+  let rating='';
+  if(kind==='movie'){const us=((d.release_dates||{}).results||[]).find(x=>x.iso_3166_1==='US');rating=us?((us.release_dates.find(x=>x.certification)||{}).certification||''):''}
+  else{const us=((d.content_ratings||{}).results||[]).find(x=>x.iso_3166_1==='US');rating=us?us.rating:''}
+  $('rating').value=rating;
+  const crew=(d.credits||{}).crew||[];
+  $('director').value=kind==='movie'?crew.filter(c=>c.job==='Director').map(c=>c.name).join(', '):(d.created_by||[]).map(c=>c.name).join(', ');
+  $('cast').value=((d.credits||{}).cast||[]).slice(0,6).map(c=>c.name).join(', ');
+  $('plot').value=d.overview||'';
+  if(d.poster_path)$('poster').src='https://image.tmdb.org/t/p/w342'+d.poster_path;
+}
+let lastResults=[],lastKind='movie';
+async function search(title,kind,year){
+  const p={query:title,include_adult:'false'};
+  if(year)p[kind==='movie'?'year':'first_air_date_year']=year;
+  const j=await tmdbFetch('/search/'+kind,p);
+  return j.results||[];
+}
+// Tries the cleaned title, then progressively shorter versions, so extra retail wording never blocks a match.
+async function smartSearch(raw,kind){
+  const {title,year}=cleanTitle(raw);
+  const cands=[];const add=x=>{x=x.trim();if(x&&!cands.includes(x))cands.push(x)};
+  add(title);add(title.split(/\s*[:\-–]\s+/)[0]);
+  const w=title.split(' ');
+  for(let n=w.length-1;n>=1&&cands.length<7;n--)add(w.slice(0,n).join(' '));
+  for(const q of cands){
+    let res=[];
+    if(year)res=await search(q,kind,year);
+    if(!res.length)res=await search(q,kind);
+    if(res.length){
+      if(year){const m=res.filter(r=>(r.release_date||r.first_air_date||'').slice(0,4)===year);res=m.concat(res.filter(r=>!m.includes(r)))}
+      return {res,q};
+    }
+  }
+  return {res:[],q:title};
+}
+$('f').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const upc=$('upc').value.replace(/\D/g,'');
+  if(upc.length<8){say('Enter the full UPC (digits only, usually 12).','bad');return}
+  const kind=$('kind').value;lastKind=kind;
+  $('go').disabled=true;$('altlist').innerHTML='';
+  say('Looking up '+upc+'…');
+  $('result').hidden=false;
+  let info={title:'',brand:'',desc:'',img:''},err='';
+  try{info=await upcLookup(upc)}catch(x){err=x.message}
+  fillBasic(info);
+  try{
+    if(info.title&&store.get('tmdbkey','')){
+      const {res,q}=await smartSearch(info.title,kind);lastResults=res;
+      if(res.length){await fillFromTmdb(res[0],kind);say('Found it (searched "'+q+'"). Check that it looks right, then add it to your list.','ok')}
+      else say('Barcode found ("'+info.title+'") but no TMDB match. Edit the title and click "Show other matches".','bad');
+    }else if(info.title){say('Title found. Add a TMDB key in Settings to also fill in year, plot and cast.','mut')}
+    else{say((err||'No title found.')+(checkDigitOk(upc)?'':' Also, the last digit of that UPC does not pass the barcode check, so it may be mistyped.'),'bad')}
+  }catch(x){say(x.message,'bad')}
+  folderName();
+  $('go').disabled=false;
+});
+$('alts').onclick=async()=>{
+  if(!store.get('tmdbkey','')){say('Add a TMDB key in Settings first.','bad');return}
+  try{
+    lastResults=(await smartSearch($('title').value,lastKind)).res;
+    const box=$('altlist');box.innerHTML='';
+    lastResults.slice(0,8).forEach(r=>{
+      const b=document.createElement('button');b.className='sec sm';b.style.margin='0 6px 6px 0';
+      b.textContent=(r.title||r.name)+' ('+((r.release_date||r.first_air_date||'').slice(0,4)||'?')+')';
+      b.onclick=async()=>{await fillFromTmdb(r,lastKind);folderName();say('Updated.','ok')};
+      box.appendChild(b);
+    });
+    if(!lastResults.length)box.textContent='No matches. Try editing the title.';
+  }catch(err){say(err.message,'bad')}
+};
+['title','year','tmdb'].forEach(i=>$(i).addEventListener('input',folderName));
+$('copyfolder').onclick=()=>copy($('folder').textContent);
+function copy(t){navigator.clipboard.writeText(t).then(()=>say('Copied.','ok'),()=>say('Copy failed; select the text and copy it manually.','bad'))}
+$('save').onclick=()=>{
+  if(!$('title').value.trim()){say('There is no title to save.','bad');return}
+  const rec={upc:($('upc').value.replace(/\D/g,'')),title:$('title').value.trim(),year:$('year').value.trim(),tmdb:$('tmdb').value.trim(),runtime:$('runtime').value,genres:$('genres').value,rating:$('rating').value,director:$('director').value,cast:$('cast').value,plot:$('plot').value,folder:$('folder').textContent};
+  list=list.filter(x=>x.upc!==rec.upc);list.unshift(rec);store.set('dvdlist',list);render();
+  $('result').hidden=true;$('upc').value='';$('upc').focus();say('Added "'+rec.title+'". Ready for the next disc.','ok');
+};
+function render(){
+  $('count').textContent='My list ('+list.length+')';
+  const tb=$('rows');tb.innerHTML='';
+  list.forEach((r,i)=>{
+    const tr=document.createElement('tr');
+    [r.upc,r.folder,r.genres,r.runtime].forEach(v=>{const td=document.createElement('td');td.textContent=v||'';tr.appendChild(td)});
+    const td=document.createElement('td');
+    const c=document.createElement('button');c.className='sec sm';c.textContent='Copy name';c.onclick=()=>copy(r.folder);
+    const d=document.createElement('button');d.className='sec sm';d.style.marginLeft='6px';d.textContent='Remove';d.onclick=()=>{list.splice(i,1);store.set('dvdlist',list);render()};
+    td.append(c,d);tr.appendChild(td);tb.appendChild(tr);
+  });
+}
+function csvText(){
+  const cols=['upc','title','year','tmdb','runtime','genres','rating','director','cast','plot','folder'];
+  const q=v=>'"'+String(v||'').replace(/"/g,'""')+'"';
+  return [cols.join(',')].concat(list.map(r=>cols.map(c=>q(r[c])).join(','))).join('\n');
+}
+$('csv').onclick=()=>{
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([csvText()],{type:'text/csv'}));a.download='my-dvds.csv';a.click();
+};
+$('copycsv').onclick=()=>copy(csvText());
+function parseCSV(t){
+  t=t.replace(/^\uFEFF/,'');
+  const rows=[];let row=[],f='',q=false;
+  for(let i=0;i<t.length;i++){
+    const c=t[i];
+    if(q){if(c==='"'){if(t[i+1]==='"'){f+='"';i++}else q=false}else f+=c}
+    else if(c==='"')q=true;
+    else if(c===','){row.push(f);f=''}
+    else if(c==='\n'||c==='\r'){if(c==='\r'&&t[i+1]==='\n')i++;row.push(f);f='';if(row.some(x=>x!==''))rows.push(row);row=[]}
+    else f+=c;
+  }
+  row.push(f);if(row.some(x=>x!==''))rows.push(row);
+  return rows;
+}
+$('imp').onclick=()=>$('impfile').click();
+$('impfile').onchange=async e=>{
+  const file=e.target.files[0];if(!file)return;
+  try{
+    const rows=parseCSV(await file.text());
+    const head=rows.shift().map(h=>h.trim().toLowerCase());
+    if(!head.includes('upc')||!head.includes('title'))throw new Error('That does not look like a CSV exported from this tool (needs "upc" and "title" columns).');
+    const cols=['upc','title','year','tmdb','runtime','genres','rating','director','cast','plot','folder'];
+    let added=0,updated=0;
+    rows.forEach(r=>{
+      const rec={};cols.forEach(c=>{const i=head.indexOf(c);rec[c]=i>=0?(r[i]||'').trim():''});
+      if(!rec.upc&&!rec.title)return;
+      const idx=list.findIndex(x=>x.upc===rec.upc&&rec.upc);
+      if(idx>=0){list[idx]=rec;updated++}else{list.push(rec);added++}
+    });
+    store.set('dvdlist',list);render();
+    say('Imported '+added+' new and updated '+updated+' existing.','ok');
+  }catch(err){say(err.message,'bad')}
+  e.target.value='';
+};
+
+$('clear').onclick=()=>{if(confirm('Clear the whole list?')){list=[];store.set('dvdlist',list);render()}};
+$('savekey').onclick=()=>{store.set('tmdbkey',$('key').value.trim());say('Key saved.','ok')};
+$('key').value=store.get('tmdbkey','');
+render();
+</script>
+</body>
+</html>
