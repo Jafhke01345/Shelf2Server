@@ -2,9 +2,8 @@ name: CI
 on: [push, pull_request]
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
-      fail-fast: false
       matrix:
         python: ["3.9", "3.11", "3.13"]
     steps:

@@ -56,6 +56,12 @@ if __name__ == "__main__":
                 app.db.mark_exported(d["id"])
             if state == "done":
                 app.db.set_jellyfin_flags({("movie", tid)})
+    if os.environ.get("DEV_PRICES"):  # fake CompSniper so prices can be tried without keys
+        app.config.update({"compsniper_key": "cs_dev"})
+        for t, y, v in (("Beetlejuice", 1988, (6, 8, 9, 11)), ("Blade Runner", 1982, (9, 12, 14)), ("Dune", 2021, (5, 6, 8)), ("Alien", 1979, (12, 15, 18)),
+                        ("The Thing", 1982, (14, 19, 22)), ("Back to the Future", 1985, (7, 9, 10))):
+            app.fetch.cs_items["%s %d DVD" % (t, y)] = [{"soldPrice": x, "soldCurrency": "USD", "endedAt": "2026-12-%02dT12:00:00Z" % (n + 1), "condition": "Pre-Owned",
+                                                          "title": t + " DVD", "url": "https://www.ebay.com/itm/%d" % (n + 1)} for n, x in enumerate(v)]
     srv = make_server(app, "127.0.0.1", port)
     print("ready", port, flush=True)
     srv.serve_forever()

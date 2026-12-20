@@ -58,6 +58,15 @@ Settings shows a status light for the connection: Connected (with server name, v
 
 The Dashboard tab (and a strip on the Scan page) counts discs through the workflow: **scanned**, **not yet ripped**, **ripped but not converted**, and **ready in Jellyfin** (with how many Jellyfin has confirmed). Click a number to see those movies in the Library. A ripped movie that is still waiting for HandBrake shows a notice on the Dashboard, Scan and Library pages. A fifth tile, **needs .en.srt subtitles**, counts converted movies that do not have an English subtitle file yet.
 
+## Prices and collection value
+
+Optional. Each movie gets a **median price**, shown on its Library card, and the bar at the bottom of the Library adds them up into a **collection value** for whatever the current search and filters show (with how many movies are priced and the low to high range). Click a card to open the movie page: its details plus the price breakdown (median, low, average, high, how many sales, and the individual sales with links).
+
+- **CompSniper** (sold prices): add your own key in Settings, Prices. The app searches completed eBay sales by title, year and "DVD" and takes the median of what copies actually sold for. CompSniper searches by words, not by UPC, so a special edition or box set can pull in the wrong sales. The movie page lets you change the search words and search again.
+- **eBay Browse API** (fallback): add your own eBay App ID and Cert ID (free from developer.ebay.com). It looks up current listings by UPC. These are asking prices, not sold prices, and the card and movie page say so. eBay's sold-price API is not open to most developers.
+- A price is looked up automatically after each scan (turn this off in Settings) and **Update prices** in the Library refreshes the whole collection, skipping prices under 30 days old. It stops if CompSniper reports your quota is used up. A failed lookup never removes an earlier price.
+- Very high or low outliers are trimmed when there are enough sales. Keys stay on the server and are never sent to the browser. Check each service's own terms and plan limits; you pay for your own usage.
+
 ## English subtitles (MKVToolNix)
 
 After a movie is ripped or converted, the app pulls out its English subtitles and saves them as `Movie Name (Year) [tmdbid-N].en.srt` next to the video, where Jellyfin finds them on its next library scan. It follows this pipeline, running each tool as a separate process:
@@ -118,7 +127,7 @@ This project is open about the services it relies on, because a product built on
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 162 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 196 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 
@@ -133,6 +142,7 @@ shelf2server/
   jfimport.py     writes .nfo and posters into movies Jellyfin already has
   rip.py          MakeMKV and HandBrake wrapper
   subs.py         subtitle extraction (mkvmerge, mkvextract, vobsub2srt, ccextractor)
+  prices.py       CompSniper and eBay price lookups, medians, collection value
   db.py           SQLite schema, migrations and queries
   backup.py       backups, rotation, restore
   auth.py         password hashing and sessions
@@ -143,7 +153,7 @@ shelf2server/
 
 ### API
 
-JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`.
+JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`.
 
 ## Troubleshooting
 

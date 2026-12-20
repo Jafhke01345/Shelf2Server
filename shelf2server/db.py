@@ -66,13 +66,27 @@ MIGRATIONS = [
     ALTER TABLE discs ADD COLUMN subs_note TEXT NOT NULL DEFAULT '';
     ALTER TABLE discs ADD COLUMN video_path TEXT NOT NULL DEFAULT '';
     """,
+    # Prices: median/mean/low/high in US dollars, where they came from, and the listings behind them (JSON).
+    """
+    ALTER TABLE discs ADD COLUMN price_median REAL;
+    ALTER TABLE discs ADD COLUMN price_mean REAL;
+    ALTER TABLE discs ADD COLUMN price_low REAL;
+    ALTER TABLE discs ADD COLUMN price_high REAL;
+    ALTER TABLE discs ADD COLUMN price_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE discs ADD COLUMN price_source TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN price_kind TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN price_at TEXT;
+    ALTER TABLE discs ADD COLUMN price_note TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN price_query TEXT NOT NULL DEFAULT '';
+    ALTER TABLE discs ADD COLUMN price_data TEXT NOT NULL DEFAULT '';
+    """,
 ]
 
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
     "director", "cast_names", "plot", "poster_path", "notes",
 ]
-SORTS = {"title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
+SORTS = {"price": "price_median", "title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
          "runtime": "CAST(runtime AS INTEGER)", "upc": "upc"}
 
 
@@ -251,7 +265,8 @@ class Database:
                 if flag != r["in_jellyfin"]:
                     self.conn.execute("UPDATE discs SET in_jellyfin=? WHERE id=?", (flag, r["id"]))
 
-    def list_discs(self, q="", kind="", flag="", sort="created_at", order="desc", limit=50, offset=0):
+    @staticmethod
+    def _where(q, kind, flag):
         where, params = [], []
         if q:
             like = _like(q)
@@ -283,7 +298,31 @@ class Database:
             where.append("converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie'")
         elif flag == "has_subs":
             where.append("subs_at IS NOT NULL")
-        clause = (" WHERE " + " AND ".join(where)) if where else ""
+        return ((" WHERE " + " AND ".join(where)) if where else ""), params
+
+    def value_summary(self, q="", kind="", flag=""):
+        clause, params = self._where(q, kind, flag)
+        r = self._one("SELECT COUNT(*) AS n, SUM(price_median IS NOT NULL) AS priced, ROUND(SUM(price_median),2) AS total, "
+                      "ROUND(SUM(price_low),2) AS low, ROUND(SUM(price_high),2) AS high, "
+                      "SUM(price_median IS NOT NULL AND price_kind='asking') AS asking, MAX(price_at) AS updated FROM discs" + clause, params)
+        return {"discs": int(r["n"] or 0), "priced": int(r["priced"] or 0), "total": r["total"] or 0.0, "low": r["low"] or 0.0,
+                "high": r["high"] or 0.0, "asking": int(r["asking"] or 0), "updated": r["updated"]}
+
+    def priceable(self):
+        return self._all("SELECT id, title, price_at FROM discs ORDER BY id")
+
+    def set_price(self, disc_id, stats, source, kind, comps, query, note):
+        self._run("UPDATE discs SET price_median=?,price_mean=?,price_low=?,price_high=?,price_count=?,price_source=?,price_kind=?,"
+                  "price_at=?,price_note=?,price_query=?,price_data=? WHERE id=?",
+                  (stats["median"], stats["mean"], stats["low"], stats["high"], stats["count"], source, kind, now(), note, query,
+                   json.dumps(comps), disc_id))
+        self._changed()
+
+    def set_price_note(self, disc_id, note):
+        self._run("UPDATE discs SET price_note=? WHERE id=?", (note, disc_id))
+
+    def list_discs(self, q="", kind="", flag="", sort="created_at", order="desc", limit=50, offset=0):
+        clause, params = self._where(q, kind, flag)
         col = SORTS.get(sort, SORTS["created_at"])
         direction = "ASC" if str(order).lower() == "asc" else "DESC"
         total = self._one("SELECT COUNT(*) AS n FROM discs" + clause, params)["n"]

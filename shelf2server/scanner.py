@@ -93,7 +93,9 @@ class ScanService:
     def _save(self, meta, upc, kind):
         data = dict(meta, upc=upc, kind=kind)
         try:
-            return self.app.db.add_disc(data)
+            disc = self.app.db.add_disc(data)
+            self.app.prices.queue(disc["id"])
+            return disc
         except DuplicateError:
             return self.app.db.find_disc_by_upc(upc)
 

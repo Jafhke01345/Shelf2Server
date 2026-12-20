@@ -14,10 +14,12 @@ from . import __version__
 from .auth import hash_password, verify_password
 from .backup import BackupError
 from .branding import DONATIONS
+from .config import SECRETS
 from .db import DISC_FIELDS, DuplicateError
 from .jellyfin import ExportError
 from .matcher import brief, search_candidates
 from .portability import export_csv, import_csv
+from .prices import FRESH_DAYS, default_query
 from .rip import RipError
 from .subs import SubsError
 from .sources import SourceError
@@ -56,7 +58,8 @@ def state(h):
     out = {"version": __version__, "auth_required": app.auth.enabled, "authenticated": ok, "donate": DONATIONS}
     if ok:
         out.update(config=app.config.public(), stats=app.db.stats(), scans=app.db.scan_counts(),
-                   rip=dict(app.rip.tools_public(), **app.subs.tools_public()))
+                   rip=dict(app.rip.tools_public(), **app.subs.tools_public()),
+                   prices=app.prices.status()["sources"])
     h.send_json(out)
 
 
@@ -88,11 +91,11 @@ def put_config(h):
     body = h.json()
     changes = {k: v for k, v in body.items() if k not in ("clear", "password_hash")}
     # Secret fields are only replaced when a new value is typed; blank means "keep".
-    for secret in ("tmdb_api_key", "upcitemdb_key", "jellyfin_api_key"):
+    for secret in SECRETS:
         if not str(changes.get(secret, "")).strip():
             changes.pop(secret, None)
     for key in body.get("clear") or []:
-        if key in ("tmdb_api_key", "upcitemdb_key", "jellyfin_api_key"):
+        if key in SECRETS:
             changes[key] = ""
     h.app.config.update(changes)
     h.send_json(h.app.config.public())
@@ -110,6 +113,9 @@ def test_config(h):
             if st["state"] != "ok":
                 raise SourceError(st["message"])
             msg = st["message"] + "."
+        elif target in ("compsniper", "ebay"):
+            app.prices.test(target)
+            msg = "CompSniper accepted the key." if target == "compsniper" else "eBay accepted the keys."
         elif target == "folders":
             bits = []
             for key, label in (("movies_dir", "Movies"), ("tv_dir", "TV")):
@@ -303,7 +309,43 @@ def list_discs(h):
     rows, total = h.app.db.list_discs(q.get("q", ""), q.get("kind", ""), q.get("flag", ""), q.get("sort", "created_at"),
                                       q.get("order", "desc"), per, (page - 1) * per)
     h.send_json({"discs": [h.app.public_disc(r) for r in rows], "total": total, "page": page, "per": per,
-                 "stats": h.app.db.stats()})
+                 "stats": h.app.db.stats(), "value": h.app.db.value_summary(q.get("q", ""), q.get("kind", ""), q.get("flag", ""))})
+
+
+@route("GET", "/api/discs/<id>")
+def get_disc(h, id):
+    d = _disc(h, id)
+    out = h.app.public_disc(d)
+    try:
+        out["comps"] = json.loads(d.get("price_data") or "[]")
+    except ValueError:
+        out["comps"] = []
+    out["price_query_default"] = default_query(d)
+    out["price_fresh_days"] = FRESH_DAYS
+    h.send_json(out)
+
+
+@route("GET", "/api/prices")
+def prices_status(h):
+    h.send_json(h.app.prices.status())
+
+
+@route("POST", "/api/prices/refresh")
+def prices_refresh(h):
+    body = h.json()
+    try:
+        if body.get("disc_id") is not None:
+            _disc(h, body["disc_id"])
+            h.app.prices.refresh(int(body["disc_id"]), (str(body.get("query") or "")[:120]) or None)
+            return get_disc(h, body["disc_id"])
+        h.send_json(h.app.prices.start(bool(body.get("force"))))
+    except (SourceError, ValueError) as exc:
+        raise HttpError(400, str(exc))
+
+
+@route("POST", "/api/prices/cancel")
+def prices_cancel(h):
+    h.send_json({"ok": True, "running": h.app.prices.cancel()})
 
 
 @route("POST", "/api/discs")

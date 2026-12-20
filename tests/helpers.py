@@ -46,6 +46,9 @@ class FakeWeb:
         self.jellyfin_items = {"Movie": [{"Name": "Beetlejuice", "ProviderIds": {"Tmdb": "605"}}], "Series": []}
         self.tmdb_status = 200
         self.jf_modern, self.jf_legacy, self.jf_calls = True, True, []
+        # Prices: CompSniper answers by keyword, eBay by UPC. Set cs_status/ebay_status to simulate failures.
+        self.cs_items, self.cs_status, self.cs_body, self.cs_calls = {}, 200, None, []
+        self.ebay_items, self.ebay_token_status, self.ebay_search_status, self.ebay_calls = {}, 200, 200, []
 
     def __call__(self, url, headers=None, method="GET", data=None, timeout=20):
         self.calls.append(url)
@@ -69,6 +72,22 @@ class FakeWeb:
             return (200, {}, json.dumps(d).encode()) if d else (404, {}, b"{}")
         if u.netloc == "image.tmdb.org":
             return 200, {}, b"\xff\xd8\xff fake jpeg"
+        if u.netloc == "api.compsniper.com":
+            self.cs_calls.append((u.path, q, dict(headers or {})))
+            if self.cs_status != 200:
+                return self.cs_status, ({"retry-after": "1"} if self.cs_status == 429 else {}), json.dumps(self.cs_body or {"error": "x"}).encode()
+            if u.path == "/v1/account/usage":
+                return 200, {}, json.dumps({"used": 3, "quota": 1000}).encode()
+            return 200, {}, json.dumps({"keyword": q.get("keyword"), "items": self.cs_items.get(q.get("keyword"), []), "summary": {}}).encode()
+        if u.netloc == "api.ebay.com":
+            self.ebay_calls.append((u.path, q, dict(headers or {}), data))
+            if u.path == "/identity/v1/oauth2/token":
+                if self.ebay_token_status != 200:
+                    return self.ebay_token_status, {}, json.dumps({"error": "invalid_client"}).encode()
+                return 200, {}, json.dumps({"access_token": "tok-%d" % len(self.ebay_calls), "expires_in": 7200}).encode()
+            if self.ebay_search_status != 200:
+                return self.ebay_search_status, {}, b"{}"
+            return 200, {}, json.dumps({"total": 1, "itemSummaries": self.ebay_items.get(q.get("gtin"), [])}).encode()
         if u.hostname == "jf.local":
             self.jf_calls.append((u.path, dict(headers or {})))
             if u.path == "/System/Info/Public":

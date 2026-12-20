@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.0
+
+- Prices: median sold price per movie from CompSniper (your own key), with an eBay Browse fallback by UPC (asking prices, labelled as such). Looked up after each scan and on demand with Update prices (skips prices under 30 days old, stops at quota).
+- Library: median price on every card, a Price column and sort, and a collection value bar at the bottom that follows the current search and filters.
+- New movie page (click a card): metadata plus the price breakdown, the individual sales, and editable search words to correct a wrong match.
+- Settings: Prices card with test buttons. Database migration 5. 196 tests.
+
 ## 1.4.0
 
 - English subtitles: mkvmerge finds the track, mkvextract pulls it out, and it is saved as `.en.srt` next to the video (SubRip is renamed, DVD VobSub is converted with vobsub2srt, closed captions via ccextractor when there is no track). Runs automatically after a rip or conversion, or on demand for one movie or all waiting. Existing `.en.srt` files are never overwritten.

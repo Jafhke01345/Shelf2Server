@@ -78,6 +78,9 @@ function checkDigitOk(c) {
   return (10 - sum % 10) % 10 === chk;
 }
 const poster = (url, cls = '') => url ? h('img', { src: url, alt: '', loading: 'lazy', class: cls }) : h('div', { class: 'ph ' + cls });
+const usd = n => n == null ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const when = iso => { if (!iso) return ''; const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); };
+const kindWord = k => k === 'sold' ? 'sold' : 'asking';
 const label = d => d.title + (d.year ? ' (' + d.year + ')' : '');
 
 /* ---------- auth + boot ---------- */
@@ -91,7 +94,7 @@ async function boot() {
   const st = await api('/api/state');
   if (st.auth_required && !st.authenticated) return showLogin();
   $('#login').hidden = true; $('#app').hidden = false;
-  S.config = st.config; S.rip = st.rip || {}; S.stats = st.stats; S.counts = st.scans; $('#ver').textContent = 'v' + st.version; $('#ver2').textContent = '\u00b7 v' + st.version; setupCoffee(st.donate || []); wireHeader();
+  S.config = st.config; S.rip = st.rip || {}; S.prices = st.prices || {}; S.stats = st.stats; S.counts = st.scans; $('#ver').textContent = 'v' + st.version; $('#ver2').textContent = '\u00b7 v' + st.version; setupCoffee(st.donate || []); wireHeader();
   updateBadge(); updateNav(); route(); poll(); refreshJfPill();
 }
 function updateNav() { $('#nav-rip').hidden = !S.rip.makemkv; }
@@ -161,14 +164,14 @@ async function poll(now) {
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie };
 function route() {
-  const name = (location.hash || '#scan').slice(1);
-  clearTimeout(S.ripTimer); S.statHosts = [];
+  const [name, arg] = (location.hash || '#scan').slice(1).split('/');
+  clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
-  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === S.view));
+  document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
   $('#view').replaceChildren();
-  VIEWS[S.view]();
+  VIEWS[S.view](arg);
 }
 window.addEventListener('hashchange', route);
 
@@ -509,7 +512,7 @@ function viewLibrary() {
   const viewBtn = (v, n) => h('button', { type: 'button', class: 'sm fpill' + (L.view === v ? ' on' : ''), onclick: () => { L.view = v; try { localStorage.setItem('libview', v); } catch (e) {} route(); } }, n);
   const tools = h('div', {}, h('div', { class: 'filterrow' }, search, pillBox, h('button', { class: 'glow', onclick: () => { location.hash = '#scan'; } }, '+ Add disc (UPC)')),
     h('div', { class: 'filterrow' }, sel('kind', [['', 'All types'], ['movie', 'Movies'], ['tv', 'TV']]), flagSel,
-      sel('sort', [['created_at', 'Newest'], ['title', 'Title'], ['year', 'Year'], ['runtime', 'Runtime']]), h('span', { class: 'viewtoggle' }, viewBtn('grid', 'Posters'), viewBtn('table', 'Table'))));
+      sel('sort', [['created_at', 'Newest'], ['title', 'Title'], ['year', 'Year'], ['runtime', 'Runtime'], ['price', 'Price (high to low)']]), h('span', { class: 'viewtoggle' }, viewBtn('grid', 'Posters'), viewBtn('table', 'Table'))));
   const actions = h('div', { class: 'tools' },
     h('button', { class: 'primary', onclick: guard(async () => {
       if (!await ask('Create folders, NFO files and posters for every disc not exported yet?', 'Export')) return;
@@ -525,7 +528,19 @@ function viewLibrary() {
     await api('/api/jellyfin/import', { method: 'POST' }); watchImport();
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, bulk, table, pager));
+  const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' });
+  const priceBtn = h('button', { title: 'Looks up sold prices for every movie that has no price yet or whose price is over 30 days old', onclick: guard(async () => {
+    if (!S.prices || !(S.prices.compsniper || S.prices.ebay)) { toast('Add a CompSniper key or eBay keys in Settings first.', 'bad'); return; }
+    try { await api('/api/prices/refresh', { method: 'POST', body: {} }); }
+    catch (e) {
+      if (!String(e.message).includes('30 days')) throw e;
+      if (!await ask('Every price is under 30 days old. Look them all up again anyway? This uses one search per movie.', 'Update all')) return;
+      await api('/api/prices/refresh', { method: 'POST', body: { force: true } });
+    }
+    S.priceWatched = true; watchPrices();
+  }) }, 'Update prices');
+  actions.insertBefore(priceBtn, actions.querySelector('a'));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
@@ -545,17 +560,46 @@ function viewLibrary() {
     dlg.onclose = null; dlg.showModal();
   }
   watchImport();
+  async function watchPrices() {
+    clearTimeout(S.priceTimer);
+    let j; try { j = (await api('/api/prices')).job; } catch (e) { return; }
+    if (S.view !== 'library' || !j) return;
+    const active = j.status === 'running';
+    priceBox.replaceChildren(...(active ? [h('div', { class: 'row small muted' }, 'Updating prices: ' + j.index + ' of ' + j.total + (j.current ? ' · ' + j.current : ''),
+      h('button', { class: 'sm', onclick: guard(async () => { await api('/api/prices/cancel', { method: 'POST', body: {} }); }) }, 'Stop')),
+      h('progress', { class: 'rip', max: Math.max(1, j.total), value: j.index, 'aria-label': 'Price update progress' })] : []));
+    if (active) { S.priceWatched = true; S.priceTimer = setTimeout(watchPrices, 1500); load(); return; }
+    if (!S.priceWatched || S.priceSeen === j.started_at) return;     // only announce a run this page saw start
+    S.priceSeen = j.started_at; S.priceWatched = false; load();
+    const dlg = $('#dlg');
+    dlg.replaceChildren(h('h2', {}, j.status === 'cancelled' ? 'Price update stopped' : 'Price update finished'),
+      h('p', {}, j.priced + ' priced' + (j.failed ? ', ' + j.failed + ' without a price' : '') + (j.skipped_fresh ? ', ' + j.skipped_fresh + ' skipped because they are under 30 days old' : '') + '.'),
+      ...[j.stopped ? h('p', { class: 'msg bad' }, j.stopped) : null,
+        j.problems.length ? h('ul', { class: 'small' }, j.problems.slice(0, 30).map(t => h('li', {}, t))) : null,
+        h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => dlg.close() }, 'Close'))].filter(Boolean));
+    dlg.onclose = null; dlg.showModal();
+  }
+  watchPrices();
+  function drawValue(v) {
+    if (!v || !v.discs) { valueBar.replaceChildren(); return; }
+    const parts = [h('div', { class: 'vtot' }, h('span', { class: 'vlabel' }, 'Collection value'), h('b', {}, v.priced ? usd(v.total) : '—'))];
+    parts.push(h('div', { class: 'vsmall' }, v.priced + ' of ' + v.discs + ' priced' + (v.priced ? ' · range ' + usd(v.low) + ' to ' + usd(v.high) : '')));
+    if (v.asking) parts.push(h('div', { class: 'vsmall' }, (v.priced - v.asking) + ' by sold price, ' + v.asking + ' by current asking price'));
+    if (v.updated) parts.push(h('div', { class: 'vsmall' }, 'Last updated ' + when(v.updated)));
+    if (!v.priced) parts.push(h('div', { class: 'vsmall' }, 'Use Update prices to look them up.'));
+    valueBar.replaceChildren(...parts);
+  }
 
   async function load() {
     L.data = await guard(() => api('/api/discs?' + new URLSearchParams({ q: L.q, kind: L.kind, flag: L.flag, sort: L.sort, order: L.sort === 'title' ? 'asc' : 'desc', page: L.page, per: 50 })))();
     if (!L.data) return;
-    const d = L.data;
+    const d = L.data; drawValue(d.value);
     info.textContent = d.total + ' disc' + (d.total === 1 ? '' : 's') + ' shown · ' + d.stats.exported + ' exported · ' + d.stats.in_jellyfin + ' in Jellyfin';
     const allBox = h('input', { type: 'checkbox', 'aria-label': 'Select all', onchange: e => { d.discs.forEach(x => e.target.checked ? L.sel.add(x.id) : L.sel.delete(x.id)); load(); } });
     allBox.checked = d.discs.length > 0 && d.discs.every(x => L.sel.has(x.id));
     if (L.view === 'grid') table.replaceChildren(h('div', { class: 'posters' }, d.discs.length ? d.discs.map(pcard) : [h('p', { class: 'muted' }, 'No discs match.')]));
-    else table.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, allBox), h('th'), h('th', {}, 'Title'), h('th', {}, 'UPC'), h('th', {}, 'Details'), h('th', {}, 'Status'), h('th'))),
-      h('tbody', {}, d.discs.length ? d.discs.map(row) : [h('tr', {}, h('td', { colspan: 7, class: 'muted' }, 'No discs match.'))])));
+    else table.replaceChildren(h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, allBox), h('th'), h('th', {}, 'Title'), h('th', {}, 'UPC'), h('th', {}, 'Details'), h('th', {}, 'Price'), h('th', {}, 'Status'), h('th'))),
+      h('tbody', {}, d.discs.length ? d.discs.map(row) : [h('tr', {}, h('td', { colspan: 8, class: 'muted' }, 'No discs match.'))])));
     const pages = Math.max(1, Math.ceil(d.total / d.per));
     pager.replaceChildren(h('button', { disabled: d.page <= 1, onclick: () => { L.page--; load(); } }, 'Previous'), 'Page ' + d.page + ' of ' + pages,
       h('button', { disabled: d.page >= pages, onclick: () => { L.page++; load(); } }, 'Next'));
@@ -575,9 +619,11 @@ function viewLibrary() {
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
       if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
-    return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Edit ' + x.title, onclick: () => editDisc(x, load) }, poster(x.poster_url)),
-      h('div', { class: 'pt' }, label(x)), h('div', { class: 'tags' }, tags),
-      h('div', { class: 'pacts' }, h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'),
+    const price = x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
+      : h('div', { class: 'pprice none' }, 'No price yet');
+    return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
+      h('div', { class: 'pt' }, label(x)), price, h('div', { class: 'tags' }, tags),
+      h('div', { class: 'pacts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'),
         S.rip.makemkv && x.kind === 'movie' && !x.converted_at && x.origin !== 'jellyfin' ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
         S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
@@ -589,9 +635,10 @@ function viewLibrary() {
       h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null), h('div', { class: 'small muted mono' }, x.folder)),
       h('td', { class: 'mono small' }, x.upc || '—'),
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
+      h('td', { class: 'small mono' }, x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
-      h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
+      h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
         S.rip.makemkv && x.kind === 'movie' && !x.converted_at ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
         S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null, ' ',
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
@@ -631,6 +678,49 @@ function editDisc(x, done) {
 }
 
 /* ---------- SETTINGS ---------- */
+/* ---------- movie page ---------- */
+async function viewMovie(id) {
+  const view = $('#view');
+  let d;
+  try { d = await api('/api/discs/' + encodeURIComponent(id || '0')); } catch (e) { view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')), h('div', { class: 'card' }, h('p', {}, 'That movie is not in your library.'))); return; }
+  if (S.view !== 'movie') return;
+  const draw = x => {
+    d = x;
+    const q = h('input', { class: 'grow', value: d.price_query || d.price_query_default, 'aria-label': 'Search words for prices', maxlength: 200 });
+    const out = h('p', { class: 'msg', role: 'status' });
+    const run = guard(async () => {
+      out.textContent = 'Looking up prices…'; out.className = 'msg';
+      try { draw(await api('/api/prices/refresh', { method: 'POST', body: { disc_id: d.id, query: q.value.trim() } })); toast('Price updated', 'ok'); }
+      catch (e) { out.textContent = e.message; out.className = 'msg bad'; }
+    });
+    const has = d.price_median != null;
+    const facts = [['Year', d.year], ['Runtime', d.runtime], ['Rating', d.rating], ['Genres', d.genres], ['Director', d.director], ['Cast', d.cast_names], ['UPC', d.upc], ['TMDB', d.tmdb_id ? 'TMDB-' + d.tmdb_id : 'No match'], ['Folder', d.folder]].filter(f => f[1]);
+    const chips = [d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
+    const stat = (k, v) => h('div', { class: 'pstat' }, h('span', { class: 'vlabel' }, k), h('b', {}, v));
+    const comps = d.comps || [];
+    const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Price'),
+      has ? h('div', {}, h('div', { class: 'pbig' }, h('b', {}, usd(d.price_median)), h('span', {}, d.price_kind === 'asking' ? ' median asking price' : ' median sold price')),
+        h('div', { class: 'pstats' }, stat('Low', usd(d.price_low)), stat('Average', usd(d.price_mean)), stat('High', usd(d.price_high)), stat(d.price_kind === 'asking' ? 'Listings used' : 'Sales used', String(d.price_count))),
+        h('p', { class: 'muted small' }, (d.price_source === 'compsniper' ? 'From completed eBay sales through CompSniper.' : 'From current eBay listings found by UPC. These are asking prices, not what copies actually sold for.') + ' Updated ' + when(d.price_at) + '. Extreme prices are left out of the numbers when there are enough listings.'))
+        : h('p', { class: 'muted' }, 'No price has been looked up for this movie yet.'),
+      d.price_note ? h('p', { class: 'msg bad' }, 'Last lookup failed: ' + d.price_note) : null,
+      comps.length ? h('div', { class: 'tablewrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Price'), h('th', {}, d.price_kind === 'asking' ? 'Listing' : 'Sold'), h('th', {}, 'Condition'), h('th', {}, 'Title'), h('th'))),
+        h('tbody', {}, comps.map(c => h('tr', {}, h('td', { class: 'mono' }, usd(c.price)), h('td', { class: 'small' }, d.price_kind === 'asking' ? '' : when(c.date)), h('td', { class: 'small' }, c.condition || ''), h('td', { class: 'small' }, c.title || ''),
+          h('td', {}, /^https:\/\//.test(c.url || '') ? h('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)))))) : null,
+      h('label', {}, 'Search words'), h('div', { class: 'row' }, q, h('button', { class: 'primary', onclick: run }, has ? 'Search again' : 'Look up price')),
+      h('p', { class: 'muted small' }, 'Prices are matched by title words, so a special edition or box set can pull in the wrong sales. Change the words and search again to fix it. ' + (S.prices && (S.prices.compsniper || S.prices.ebay) ? '' : 'Add a CompSniper key or eBay keys in Settings first.')), out);
+    view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')),
+      h('div', { class: 'card moviehead' }, h('div', { class: 'mposter' }, poster(d.poster_url)),
+        h('div', { class: 'minfo' }, h('h2', {}, label(d)), chips.length ? h('div', { class: 'tags' }, chips.map(c => h('span', { class: 'tag ok' }, c))) : null,
+          d.plot ? h('p', {}, d.plot) : null,
+          h('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v))])),
+          h('div', { class: 'row' }, h('button', { onclick: () => editDisc(d, () => viewMovie(String(d.id))) }, 'Edit details'),
+            S.rip.makemkv && d.kind === 'movie' && !d.converted_at && d.origin !== 'jellyfin' ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null))),
+      priceCard);
+  };
+  draw(d);
+}
+
 async function viewSettings() {
   S.config = await api('/api/config'); const c = S.config;
   const save = guard(async (changes, okMsg = 'Saved') => { S.config = await api('/api/config', { method: 'PUT', body: changes }); toast(okMsg, 'ok'); viewSettingsRerender(); });
@@ -698,6 +788,21 @@ async function viewSettings() {
       const body = { subs_auto: subAuto.checked }; subPaths.forEach(([k, , i]) => { body[k] = i.value; });
       await api('/api/config', { method: 'PUT', body }); S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); viewSettings();
     }) }, 'Save')));
+  const csKey = secret('compsniper_key', 'CompSniper API key', 'Looks up what copies actually sold for on eBay. Get your own key at compsniper.com; it has a monthly quota on its paid plans.');
+  const ebId = secret('ebay_app_id', 'eBay App ID (Client ID)', 'Free from developer.ebay.com. Used when CompSniper is not set or cannot answer. It finds current asking prices by UPC.');
+  const ebCert = secret('ebay_cert_id', 'eBay Cert ID (Client Secret)');
+  const priceAuto = h('input', { type: 'checkbox' }); priceAuto.checked = c.price_auto !== false;
+  const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Prices'),
+    h('p', { class: 'muted small' }, 'Optional. Gives every movie a median price and totals your collection. Both services use your own keys, which stay on this computer and are never sent to your browser. CompSniper is tried first (sold prices); eBay is the fallback (asking prices).'),
+    csKey.el, h('div', { class: 'row' }, h('span', { class: 'chip ' + (S.prices && S.prices.compsniper ? 'ok' : 'neutral') }, S.prices && S.prices.compsniper ? 'CompSniper ready' : 'CompSniper not set'), h('span', { class: 'chip ' + (S.prices && S.prices.ebay ? 'ok' : 'neutral') }, S.prices && S.prices.ebay ? 'eBay ready' : 'eBay not set')),
+    ebId.el, ebCert.el,
+    h('label', { class: 'row' }, priceAuto, ' Look up a price automatically when a disc is scanned'),
+    (() => { const m1 = h('p', { class: 'msg', role: 'status' });
+      const t = target => h('button', { onclick: guard(async () => { m1.textContent = 'Testing…'; m1.className = 'msg'; const r = await api('/api/config/test', { method: 'POST', body: { target } }); m1.textContent = r.message; m1.className = 'msg ' + (r.ok ? 'ok' : 'bad'); }) }, 'Test ' + (target === 'ebay' ? 'eBay' : 'CompSniper'));
+      return h('div', {}, h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
+        const ch = { price_auto: priceAuto.checked }; [csKey, ebId, ebCert].forEach(i => { if (!i.input.disabled) ch[i.key] = i.input.value; });
+        await api('/api/config', { method: 'PUT', body: ch }); S.prices = (await api('/api/state')).prices; toast('Saved', 'ok'); viewSettings();
+      }) }, 'Save'), t('compsniper'), t('ebay')), m1); })());
   view.replaceChildren(
     h('h2', {}, 'Settings'),
     h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
@@ -708,7 +813,7 @@ async function viewSettings() {
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
-    ripCard, subsSet,
+    priceCard, ripCard, subsSet,
     h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
     h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, c.password_set ? 'A password is set.' : 'No password. Set one before letting other devices on your network use this.'),
       h('div', { class: 'row' }, c.password_set ? pwCur : null, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: pwNew.value } }); toast('Password updated', 'ok'); viewSettings(); }) }, c.password_set ? 'Change' : 'Set password'),

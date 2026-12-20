@@ -14,6 +14,7 @@ from .jfimport import JellyfinImport
 from .rip import RipService
 from .scanner import ScanService
 from .subs import SubsService
+from .prices import PriceService
 from .sources import RateLimiter, SourceError, Tmdb, UpcItemDb, default_fetch
 
 log = logging.getLogger("shelf2server")
@@ -41,6 +42,7 @@ class App:
         self.rip = RipService(self)
         self.jfimport = JellyfinImport(self)
         self.subs = SubsService(self)
+        self.prices = PriceService(self)
         if start_workers:
             self.scanner.start()
             self.backups.start()
@@ -51,6 +53,7 @@ class App:
     def close(self):
         self.rip.cancel()
         self.subs.cancel()
+        self.prices.cancel()
         self.scanner.stop()
         if self.backups:
             self.backups.stop()
@@ -115,6 +118,7 @@ class App:
         d = dict(d)
         d.pop("pending_mkv", None)
         d.pop("video_path", None)
+        d.pop("price_data", None)
         d["needs_convert"] = bool(d.get("ripped_at") and not d.get("converted_at"))
         pp = (d.get("poster_path") or "").lstrip("/")
         d["poster_url"] = "/posters/" + pp if POSTER_RE.match(pp) else ""

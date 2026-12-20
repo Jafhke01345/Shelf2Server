@@ -30,15 +30,22 @@ DEFAULTS = {
     "vobsub2srt_path": "",
     "ccextractor_path": "",
     "subs_auto": True,          # pull the English .en.srt out right after a movie is converted
+    "compsniper_key": "",       # eBay sold prices (CompSniper): each person uses their own key
+    "ebay_app_id": "",          # eBay Browse API fallback (current asking prices by UPC)
+    "ebay_cert_id": "",
+    "price_auto": True,         # look a price up right after each scan
     "password_hash": "",
 }
-SECRETS = {"tmdb_api_key", "upcitemdb_key", "jellyfin_api_key"}
+SECRETS = {"tmdb_api_key", "upcitemdb_key", "jellyfin_api_key", "compsniper_key", "ebay_app_id", "ebay_cert_id"}
 # Environment variables win over the file, which suits Docker and service installs.
 ENV = {
     "TMDB_API_KEY": "tmdb_api_key",
     "UPCITEMDB_KEY": "upcitemdb_key",
     "JELLYFIN_URL": "jellyfin_url",
     "JELLYFIN_API_KEY": "jellyfin_api_key",
+    "COMPSNIPER_KEY": "compsniper_key",
+    "EBAY_APP_ID": "ebay_app_id",
+    "EBAY_CERT_ID": "ebay_cert_id",
     "MOVIES_DIR": "movies_dir",
     "TV_DIR": "tv_dir",
 }
