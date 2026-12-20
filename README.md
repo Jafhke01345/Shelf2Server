@@ -58,6 +58,14 @@ Settings shows a status light for the connection: Connected (with server name, v
 
 The Dashboard tab (and a strip on the Scan page) counts discs through the workflow: **scanned**, **not yet ripped**, **ripped but not converted**, and **ready in Jellyfin** (with how many Jellyfin has confirmed). Click a number to see those movies in the Library. A ripped movie that is still waiting for HandBrake shows a notice on the Dashboard, Scan and Library pages. A fifth tile, **needs .en.srt subtitles**, counts converted movies that do not have an English subtitle file yet.
 
+## Simple and Advanced
+
+A new install starts in **Simple**: Scan, Review, Library and Settings, with the extra buttons and settings hidden. Switch to **Advanced** in Settings, Interface and setup, to get the Dashboard and Rip tabs, the Rip/Subtitles/Audio buttons, price lookups, CSV import and export, Jellyfin import and the advanced settings cards. An existing library keeps the full interface it already had. Nothing is lost by switching.
+
+The first time you open the app, a **setup guide** lists what is ready and what is missing, with the exact install command for your system where there is one (Settings, Check my setup brings it back any time). Only the TMDB key and your Movies folder are required.
+
+**Process disc** (on every Library card and the movie page, when MakeMKV is installed) does the whole job in one click: copies the main movie off the first drive that has a disc, converts it with your saved quality setting (or keeps the full-quality MKV if that is your default), adds English subtitles when it can, and puts it in your Jellyfin folder. Audio normalization stays a separate button because it rewrites the file.
+
 ## Prices and collection value
 
 Optional. Each movie gets a **median price**, shown on its Library card, and the bar at the bottom of the Library adds them up into a **collection value** for whatever the current search and filters show (with how many movies are priced and the low to high range). Click a card to open the movie page: its details plus the price breakdown (median, low, average, high, how many sales, and the individual sales with links).
@@ -137,7 +145,7 @@ This project is open about the services it relies on, because a product built on
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 219 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 234 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 
@@ -152,6 +160,7 @@ shelf2server/
   jfimport.py     writes .nfo and posters into movies Jellyfin already has
   rip.py          MakeMKV and HandBrake wrapper
   subs.py         subtitle extraction (mkvmerge, mkvextract, vobsub2srt, ccextractor)
+  setup.py        the setup check list and install hints
   audio.py        FFmpeg audio normalization (adds a second -16 LUFS track)
   prices.py       CompSniper and eBay price lookups, medians, collection value
   db.py           SQLite schema, migrations and queries
@@ -164,7 +173,7 @@ shelf2server/
 
 ### API
 
-JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`.
+JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`, `POST /api/process`, `GET /api/setup`.
 
 ## Troubleshooting
 

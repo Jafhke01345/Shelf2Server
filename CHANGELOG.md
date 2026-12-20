@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.0
+
+- Simple and Advanced interface. New installs start Simple (Scan, Review, Library, Settings, essential buttons only); an existing library stays Advanced. Switch in Settings.
+- First-run setup guide and a "Check my setup" page: required items first, optional extras after, with the install command for Arch, Debian/Ubuntu or Fedora where the package is well known.
+- Process disc: one button that rips the main movie from the drive with a disc, converts it with the saved defaults, adds subtitles and puts it in the Jellyfin folder.
+- No database change. 234 tests.
+
 ## 1.6.0
 
 - Audio normalization with FFmpeg: adds a second AAC stereo track (mixdown, dynaudnorm, then loudnorm to -16 LUFS) to a finished MKV, leaving the video and original audio untouched and the new track non-default. On demand only: per movie or for all converted movies, with a Stop button. Safe swap (`.part` file, verified with ffprobe). Can be switched off in Settings.

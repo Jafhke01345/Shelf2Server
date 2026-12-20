@@ -371,6 +371,23 @@ class RipService:
         threading.Thread(target=self._run, args=(job, disc, mk, base), daemon=True, name="rip").start()
         return dict(job)
 
+    def process(self, disc_id):
+        """The one-button path: rip the main movie from the first drive that has a disc and convert it with the saved
+        defaults (a ripped file that is waiting just goes straight to conversion). Subtitles and the Jellyfin folder
+        follow, as in a normal rip. Nothing here is a new choice: it uses the same settings as the Rip tab."""
+        disc = self.app.db.get_disc(int(disc_id))
+        if not disc:
+            raise RipError("Movie not found")
+        if disc["converted_at"]:
+            raise RipError("%s is already in your library folder." % disc["title"])
+        if disc["ripped_at"] and disc["pending_mkv"] and os.path.isfile(disc["pending_mkv"]) and not self.app.config.get("rip_remux_only"):
+            return self.convert(disc["id"])
+        self._need_makemkv()
+        present = [d for d in self.drives() if d["present"]]
+        if not present:
+            raise RipError("Put the disc in the drive first. MakeMKV does not see a disc right now.")
+        return self.start(disc["id"], drive=present[0]["index"])
+
     def convert(self, disc_id, preset=None, keep_original=False, custom_args=None):
         """Run HandBrake on a ripped MKV that is waiting in the pending folder."""
         disc = self.app.db.get_disc(int(disc_id))

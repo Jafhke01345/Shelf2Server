@@ -80,7 +80,16 @@ function checkDigitOk(c) {
 const poster = (url, cls = '') => url ? h('img', { src: url, alt: '', loading: 'lazy', class: cls }) : h('div', { class: 'ph ' + cls });
 const usd = n => n == null ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const when = iso => { if (!iso) return ''; const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); };
-const canNorm = x => !!(S.rip.audio_norm && S.rip.ffmpeg && x.kind === 'movie' && (x.converted_at || x.origin === 'jellyfin'));
+const adv = () => S.config.ui_mode === 'advanced';
+const canProcess = x => !!(S.rip.makemkv && x.kind === 'movie' && x.origin !== 'jellyfin' && !x.converted_at);
+const hasPrices = () => !!(S.prices && (S.prices.compsniper || S.prices.ebay));
+const processDisc = guard(async x => {
+  const c = S.config, how = c.rip_remux_only || !S.rip.handbrake ? 'keeps the full-quality movie' : 'shrinks it with your saved quality setting (' + c.rip_preset + ')';
+  if (!await ask('Put "' + label(x) + '" in your disc drive, then continue. Shelf2Server copies the movie off the disc, ' + how + ', adds English subtitles if it can, and puts it in your Jellyfin folder. It takes a while, and you can leave this page.', 'Process disc')) return;
+  await api('/api/process', { method: 'POST', body: { disc_id: x.id } });
+  S.ripDisc = x.id; location.hash = '#rip'; if (S.view === 'rip') route();
+});
+const canNorm = x => !!(adv() && S.rip.audio_norm && S.rip.ffmpeg && x.kind === 'movie' && (x.converted_at || x.origin === 'jellyfin'));
 async function runAudio(id, after) {
   await api('/api/audio/start', { method: 'POST', body: { disc_id: id } });
   toast('Normalizing audio. This can take several minutes.');
@@ -106,10 +115,10 @@ async function boot() {
   const st = await api('/api/state');
   if (st.auth_required && !st.authenticated) return showLogin();
   $('#login').hidden = true; $('#app').hidden = false;
-  S.config = st.config; S.rip = st.rip || {}; S.prices = st.prices || {}; S.stats = st.stats; S.counts = st.scans; $('#ver').textContent = 'v' + st.version; $('#ver2').textContent = '\u00b7 v' + st.version; setupCoffee(st.donate || []); wireHeader();
+  S.config = st.config; if (!S.config.setup_done && !location.hash) history.replaceState(null, '', '#setup'); S.rip = st.rip || {}; S.prices = st.prices || {}; S.stats = st.stats; S.counts = st.scans; $('#ver').textContent = 'v' + st.version; $('#ver2').textContent = '\u00b7 v' + st.version; setupCoffee(st.donate || []); wireHeader();
   updateBadge(); updateNav(); route(); poll(); refreshJfPill();
 }
-function updateNav() { $('#nav-rip').hidden = !S.rip.makemkv; }
+function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-dash').hidden = !adv(); }
 function updateBadge() {
   const n = (S.counts.review || 0) + (S.counts.failed || 0);
   const b = $('#badge'); b.textContent = n; b.hidden = !n;
@@ -176,7 +185,7 @@ async function poll(now) {
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
   clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
@@ -376,7 +385,7 @@ async function viewRip() {
   });
   setMode(R.mode);
   $('#view').append(h('h2', {}, 'Rip a disc'),
-    h('div', { class: 'card' },
+    h('div', { class: 'card', id: 'ripform' },
       h('label', {}, '1. Which movie is on the disc?'), dd.discs.length ? discSel : h('p', { class: 'muted' }, 'Your library has no movies yet. Scan a UPC first.'),
       h('label', {}, '2. What should happen after ripping?'), cards, body,
       h('details', { class: 'adv' }, h('summary', {}, 'Advanced: drive and title'),
@@ -384,9 +393,10 @@ async function viewRip() {
         h('div', { class: 'row' }, h('button', { onclick: readDisc }, 'Read disc titles')), titlesBox),
       h('div', { class: 'row' }, startBtn),
       h('p', { class: 'muted small' }, 'Everything is staged first. The ripped file is kept safe until conversion succeeds, and the final video moves into your Movies folder, next to its .nfo and poster, only when complete. Only rip discs you own, and check the rules where you live.')),
-    waitBox, h('div', { class: 'card' }, h('h2', {}, 'Progress'), jobBox, histBox), subsCard());
+    waitBox, h('div', { class: 'card' }, h('h2', {}, 'Progress'), jobBox, histBox), ...(adv() ? [subsCard()] : []));
+  if (!adv()) { $('#ripform').remove(); $('#view h2').textContent = 'Processing'; }
   renderJob(st);
-  if (R.wasActive) tick(); else loadDrives();
+  if (R.wasActive) tick(); else if (adv()) loadDrives();
 }
 
 /* ---------- DASHBOARD ---------- */
@@ -531,22 +541,22 @@ function viewLibrary() {
       const r = await api('/api/export-all', { method: 'POST' });
       toast('Exported ' + r.exported + (r.failed_count ? ', ' + r.failed_count + ' failed: ' + r.failed[0].error : ''), r.failed_count ? 'bad' : 'ok'); load();
     }) }, 'Export new to Jellyfin folders'),
-    h('button', { onclick: guard(async () => { const r = await api('/api/jellyfin/sync', { method: 'POST' }); toast('Jellyfin has ' + r.matched + ' of your discs already.', 'ok'); load(); }) }, 'Check Jellyfin'),
-    h('a', { href: '/api/export.csv', download: '' }, h('button', { type: 'button' }, 'Download CSV')),
-    importButton(load), h('button', { onclick: () => editDisc(null, load) }, 'Add by hand'), info);
+    h('button', { 'data-adv': '1', onclick: guard(async () => { const r = await api('/api/jellyfin/sync', { method: 'POST' }); toast('Jellyfin has ' + r.matched + ' of your discs already.', 'ok'); load(); }) }, 'Check Jellyfin'),
+    h('a', { href: '/api/export.csv', download: '', 'data-adv': '1' }, h('button', { type: 'button' }, 'Download CSV')),
+    importButton(load), h('button', { 'data-adv': '1', onclick: () => editDisc(null, load) }, 'Add by hand'), info);
   const noticeHost = h('div'), jfBox = h('div', { class: 'jfimport' });
-  const jfImport = h('button', { title: 'Reads the movies Jellyfin already has and adds a movie.nfo and poster.jpg to each movie folder that lacks them', onclick: guard(async () => {
+  const jfImport = h('button', { 'data-adv': '1', title: 'Reads the movies Jellyfin already has and adds a movie.nfo and poster.jpg to each movie folder that lacks them', onclick: guard(async () => {
     if (!await ask('Read every movie from Jellyfin, add it to your Library, and write movie.nfo and poster.jpg into its folder? Existing .nfo files, posters and videos are never changed.', 'Import')) return;
     await api('/api/jellyfin/import', { method: 'POST' }); watchImport();
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
   const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' }), audioBox = h('div', { class: 'jfimport' });
-  const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
+  const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { 'data-adv': '1', title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
     if (!await ask('Add a normalized stereo audio track to every converted movie that does not have one yet? The video and original audio are kept as they are, but each movie file is rewritten, which takes several minutes per movie and needs free space beside it.', 'Normalize')) return;
     await api('/api/audio/start', { method: 'POST', body: {} }); S.audioWatched = true; watchAudio();
   }) }, 'Normalize audio') : null;
   if (audioBtn) actions.insertBefore(audioBtn, actions.querySelector('a'));
-  const priceBtn = h('button', { title: 'Looks up sold prices for every movie that has no price yet or whose price is over 30 days old', onclick: guard(async () => {
+  const priceBtn = h('button', { 'data-adv': '1', title: 'Looks up sold prices for every movie that has no price yet or whose price is over 30 days old', onclick: guard(async () => {
     if (!S.prices || !(S.prices.compsniper || S.prices.ebay)) { toast('Add a CompSniper key or eBay keys in Settings first.', 'bad'); return; }
     try { await api('/api/prices/refresh', { method: 'POST', body: {} }); }
     catch (e) {
@@ -557,6 +567,7 @@ function viewLibrary() {
     S.priceWatched = true; watchPrices();
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
+  if (!adv()) actions.querySelectorAll('[data-adv]').forEach(e => e.remove());
   $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, audioBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
@@ -617,7 +628,7 @@ function viewLibrary() {
   }
   watchAudio();
   function drawValue(v) {
-    if (!v || !v.discs) { valueBar.replaceChildren(); return; }
+    if (!v || !v.discs || !(hasPrices() || v.priced)) { valueBar.replaceChildren(); return; }
     const parts = [h('div', { class: 'vtot' }, h('span', { class: 'vlabel' }, 'Collection value'), h('b', {}, v.priced ? usd(v.total) : '—'))];
     parts.push(h('div', { class: 'vsmall' }, v.priced + ' of ' + v.discs + ' priced' + (v.priced ? ' · range ' + usd(v.low) + ' to ' + usd(v.high) : '')));
     if (v.asking) parts.push(h('div', { class: 'vsmall' }, (v.priced - v.asking) + ' by sold price, ' + v.asking + ' by current asking price'));
@@ -657,12 +668,13 @@ function viewLibrary() {
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
     if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
     const price = x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
-      : h('div', { class: 'pprice none' }, 'No price yet');
+      : (hasPrices() ? h('div', { class: 'pprice none' }, 'No price yet') : null);
     return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
       h('div', { class: 'pt' }, label(x)), price, h('div', { class: 'tags' }, tags),
       h('div', { class: 'pacts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'),
-        S.rip.makemkv && x.kind === 'movie' && !x.converted_at && x.origin !== 'jellyfin' ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
-        S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
+        canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null,
+        adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
+        adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
         canNorm(x) && !x.norm_at ? h('button', { class: 'sm', onclick: guard(() => runAudio(x.id, load)) }, 'Audio') : null,
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
   }
@@ -677,8 +689,9 @@ function viewLibrary() {
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
-        S.rip.makemkv && x.kind === 'movie' && !x.converted_at ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
-        S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null, ' ',
+        canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null, ' ',
+        adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
+        adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null, ' ',
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
   }
   load();
@@ -691,7 +704,7 @@ function importButton(done) {
     toast('Imported ' + r.added + ' new, updated ' + r.updated + (r.errors.length ? '. ' + r.errors[0] : ''), r.errors.length ? 'bad' : 'ok');
     f.value = ''; done();
   });
-  return h('span', {}, f, h('button', { type: 'button', onclick: () => f.click() }, 'Import CSV'));
+  return h('span', { 'data-adv': '1' }, f, h('button', { type: 'button', onclick: () => f.click() }, 'Import CSV'));
 }
 function editDisc(x, done) {
   const d = $('#dlg'), isNew = !x; x = x || { kind: 'movie' };
@@ -753,12 +766,39 @@ async function viewMovie(id) {
           d.plot ? h('p', {}, d.plot) : null,
           h('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v))])),
           h('div', { class: 'row' }, h('button', { onclick: () => editDisc(d, () => viewMovie(String(d.id))) }, 'Edit details'),
-            S.rip.makemkv && d.kind === 'movie' && !d.converted_at && d.origin !== 'jellyfin' ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null,
+            canProcess(d) ? h('button', { class: 'primary', onclick: () => processDisc(d) }, 'Process disc') : null,
+            adv() && canProcess(d) ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null,
             canNorm(d) && !d.norm_at ? h('button', { title: 'Adds a second audio track normalized to -16 LUFS; the original stays', onclick: guard(() => runAudio(d.id, () => { if (S.view === 'movie') viewMovie(String(d.id)); })) }, 'Normalize audio') : null),
           d.norm_note ? h('p', { class: 'muted small' }, 'Audio: ' + d.norm_note) : null)),
-      priceCard);
+      ...(hasPrices() || d.price_median != null ? [priceCard] : []));
   };
   draw(d);
+}
+
+/* ---------- setup guide ---------- */
+async function viewSetup() {
+  const view = $('#view');
+  const r = await api('/api/setup');
+  if (S.view !== 'setup') return;
+  const chip = c => h('span', { class: 'chip ' + (c.ok ? 'ok' : c.need === 'required' ? 'failed' : 'neutral') }, c.ok ? 'Ready' : c.need === 'required' ? 'Needed' : ['jellyfin', 'prices'].includes(c.id) ? 'Not set up' : 'Not installed');
+  const copy = cmd => guard(async () => { try { await navigator.clipboard.writeText(cmd); toast('Copied', 'ok'); } catch (e) { toast('Select the command and copy it by hand', 'bad'); } });
+  const item = c => h('div', { class: 'setupitem' },
+    h('div', { class: 'row sp' }, h('b', {}, c.name), chip(c)),
+    h('div', { class: 'small muted' }, c.unlocks),
+    c.ok ? h('div', { class: 'small mono muted' }, c.detail) : h('div', {},
+      c.fix.command ? h('div', { class: 'row' }, h('code', { class: 'cmd' }, c.fix.command), h('button', { class: 'sm', onclick: copy(c.fix.command) }, 'Copy')) : null,
+      c.fix.hint ? h('div', { class: 'small' }, c.fix.hint) : null,
+      c.goto && (c.need === 'required' || adv()) ? h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { location.hash = '#' + c.goto; } }, 'Open Settings')) : null));
+  const req = r.checks.filter(c => c.need === 'required'), opt = r.checks.filter(c => c.need !== 'required');
+  const finish = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { setup_done: true } }); location.hash = r.ready ? '#scan' : '#settings'; if (r.ready) route(); });
+  view.replaceChildren(h('h2', {}, 'Set up Shelf2Server'),
+    h('div', { class: 'card' },
+      h('p', { class: r.ready ? 'msg ok' : 'msg bad' }, r.ready ? 'You are ready to scan discs.' : 'Two things are needed before scanning works: a free TMDB key and your Movies folder.'),
+      h('h2', { class: 'setuph' }, 'Needed'), ...req.map(item)),
+    h('div', { class: 'card' }, h('h2', {}, 'Optional extras'),
+      h('p', { class: 'muted small' }, 'Each one switches on a feature. Skip any you do not want. ' + (r.can_process ? 'MakeMKV is installed, so the Process disc button is available.' : 'Install MakeMKV to get the Process disc button, which copies a movie off the disc for you.')),
+      h('details', { open: adv() || r.checks.some(c => c.ok && c.need === 'optional') }, h('summary', {}, 'Show the ' + opt.length + ' optional extras'), ...opt.map(item))),
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: finish }, r.ready ? 'Start scanning' : 'Close for now'), h('button', { onclick: () => viewSetup() }, 'Check again')));
 }
 
 async function viewSettings() {
@@ -854,6 +894,13 @@ async function viewSettings() {
       await api('/api/config', { method: 'PUT', body: { audio_norm_enabled: normOn.checked, ffmpeg_path: ffPath.value } });
       S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); viewSettings();
     }) }, 'Save')));
+  const modeSel = h('select', { 'aria-label': 'Interface' }, h('option', { value: 'simple' }, 'Simple: scan, library, process discs'), h('option', { value: 'advanced' }, 'Advanced: everything, including ripping options, dashboard, prices, subtitles and audio'));
+  modeSel.value = c.ui_mode === 'advanced' ? 'advanced' : 'simple';
+  modeSel.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { ui_mode: modeSel.value } }); updateNav(); toast('Interface set to ' + modeSel.value, 'ok'); viewSettings(); });
+  const ifaceCard = h('div', { class: 'card' }, h('h2', {}, 'Interface and setup'),
+    h('label', {}, 'How much to show'), modeSel,
+    h('p', { class: 'muted small' }, 'Simple hides the extra tabs, buttons and settings you may never use. Nothing is lost: switch to Advanced any time.'),
+    h('div', { class: 'row' }, h('button', { onclick: () => { location.hash = '#setup'; } }, 'Check my setup')));
   view.replaceChildren(
     h('h2', {}, 'Settings'),
     h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
@@ -861,10 +908,11 @@ async function viewSettings() {
       h('label', { class: 'row' }, soundBox, ' Play sounds when a scan is saved, needs review or fails'),
       h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { const was = S.muted; S.muted = false; beep('ok'); S.muted = was; if (was) toast('Sound is off. Tick the box to turn it on.'); } }, 'Play test sound')),
       h('p', { class: 'muted small' }, 'These two are saved in this browser only.')),
+    ifaceCard,
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
-    priceCard, ripCard, subsSet, audioCard,
+    ...(adv() ? [priceCard, ripCard, subsSet, audioCard] : []),
     h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
     h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, c.password_set ? 'A password is set.' : 'No password. Set one before letting other devices on your network use this.'),
       h('div', { class: 'row' }, c.password_set ? pwCur : null, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: pwNew.value } }); toast('Password updated', 'ok'); viewSettings(); }) }, c.password_set ? 'Change' : 'Set password'),

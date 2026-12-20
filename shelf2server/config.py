@@ -30,6 +30,8 @@ DEFAULTS = {
     "vobsub2srt_path": "",
     "ccextractor_path": "",
     "subs_auto": True,          # pull the English .en.srt out right after a movie is converted
+    "ui_mode": "",              # "simple" or "advanced"; blank = choose on first start
+    "setup_done": False,        # the first-run setup guide has been closed
     "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH
     "audio_norm_enabled": True,  # show the Normalize audio step; it only ever runs when you ask
     "compsniper_key": "",       # eBay sold prices (CompSniper): each person uses their own key

@@ -45,6 +45,10 @@ class App:
         self.subs = SubsService(self)
         self.audio = AudioService(self)
         self.prices = PriceService(self)
+        if self.config.get("ui_mode") not in ("simple", "advanced"):
+            # New installs start simple; an existing library keeps the full interface it already has.
+            has = bool(self.db.stats().get("total"))
+            self.config.update({"ui_mode": "advanced" if has else "simple", "setup_done": bool(self.config.get("setup_done")) or has})
         if start_workers:
             self.scanner.start()
             self.backups.start()

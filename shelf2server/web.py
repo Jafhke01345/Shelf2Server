@@ -21,6 +21,7 @@ from .matcher import brief, search_candidates
 from .portability import export_csv, import_csv
 from .prices import FRESH_DAYS, default_query
 from .rip import RipError
+from . import setup
 from .audio import AudioError
 from .subs import SubsError
 from .sources import SourceError
@@ -98,6 +99,8 @@ def put_config(h):
     for key in body.get("clear") or []:
         if key in SECRETS:
             changes[key] = ""
+    if changes.get("ui_mode") not in (None, "simple", "advanced"):
+        changes.pop("ui_mode")
     h.app.config.update(changes)
     h.send_json(h.app.config.public())
 
@@ -174,6 +177,21 @@ def rip_start(h):
         raise HttpError(400, "Choose a disc from your library first")
     h.send_json(_rip(h.app.rip.start, b["disc_id"], b.get("drive"), b.get("title"), b.get("remux"), b.get("preset"),
                      bool(b.get("keep_original")), b.get("custom_args")))
+
+
+@route("POST", "/api/process")
+def process_disc(h):
+    b = h.json()
+    try:
+        did = int(b.get("disc_id"))
+    except (TypeError, ValueError):
+        raise HttpError(400, "Choose a movie first")
+    h.send_json(_rip(h.app.rip.process, did))
+
+
+@route("GET", "/api/setup")
+def setup_checks(h):
+    h.send_json(setup.checks(h.app))
 
 
 @route("POST", "/api/rip/convert")

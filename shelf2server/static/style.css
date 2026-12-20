@@ -193,3 +193,8 @@ button.glow{border-color:var(--ac);color:var(--primary-tx);box-shadow:var(--glow
 .pbig span{color:var(--mut)}
 .pstats{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
 .pstat{display:flex;flex-direction:column;gap:2px;padding:10px 14px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);min-width:96px}
+/* setup guide */
+.setupitem{padding:12px 0;border-top:1px solid var(--line);display:flex;flex-direction:column;gap:6px}
+.setupitem:first-of-type{border-top:0}
+.cmd{display:inline-block;padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel2);font:13px ui-monospace,Menlo,Consolas,monospace;overflow-wrap:anywhere}
+.setuph{margin-top:14px}

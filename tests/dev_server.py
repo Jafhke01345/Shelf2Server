@@ -76,6 +76,8 @@ if __name__ == "__main__":
                         ("The Thing", 1982, (14, 19, 22)), ("Back to the Future", 1985, (7, 9, 10))):
             app.fetch.cs_items["%s %d DVD" % (t, y)] = [{"soldPrice": x, "soldCurrency": "USD", "endedAt": "2026-12-%02dT12:00:00Z" % (n + 1), "condition": "Pre-Owned",
                                                           "title": t + " DVD", "url": "https://www.ebay.com/itm/%d" % (n + 1)} for n, x in enumerate(v)]
+    if os.environ.get("DEV_MODE") != "fresh":
+        app.config.update({"ui_mode": os.environ.get("DEV_MODE", "advanced"), "setup_done": True})
     srv = make_server(app, "127.0.0.1", port)
     print("ready", port, flush=True)
     srv.serve_forever()
