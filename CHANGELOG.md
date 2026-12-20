@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.6.0
+
+- Audio normalization with FFmpeg: adds a second AAC stereo track (mixdown, dynaudnorm, then loudnorm to -16 LUFS) to a finished MKV, leaving the video and original audio untouched and the new track non-default. On demand only: per movie or for all converted movies, with a Stop button. Safe swap (`.part` file, verified with ffprobe). Can be switched off in Settings.
+- Database migration 6. 219 tests (one runs the real FFmpeg when it is installed).
+
 ## 1.5.0
 
 - Prices: median sold price per movie from CompSniper (your own key), with an eBay Browse fallback by UPC (asking prices, labelled as such). Looked up after each scan and on demand with Update prices (skips prices under 30 days old, stops at quota).

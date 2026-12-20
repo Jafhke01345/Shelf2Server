@@ -21,6 +21,7 @@ from .matcher import brief, search_candidates
 from .portability import export_csv, import_csv
 from .prices import FRESH_DAYS, default_query
 from .rip import RipError
+from .audio import AudioError
 from .subs import SubsError
 from .sources import SourceError
 
@@ -58,7 +59,7 @@ def state(h):
     out = {"version": __version__, "auth_required": app.auth.enabled, "authenticated": ok, "donate": DONATIONS}
     if ok:
         out.update(config=app.config.public(), stats=app.db.stats(), scans=app.db.scan_counts(),
-                   rip=dict(app.rip.tools_public(), **app.subs.tools_public()),
+                   rip=dict(app.rip.tools_public(), **app.subs.tools_public(), **app.audio.tools_public()),
                    prices=app.prices.status()["sources"])
     h.send_json(out)
 
@@ -214,6 +215,34 @@ def subs_start(h):
 @route("POST", "/api/subs/cancel")
 def subs_cancel(h):
     h.send_json({"cancelled": h.app.subs.cancel()})
+
+
+# ---------------------------------------------------------------- audio normalization (FFmpeg)
+@route("GET", "/api/audio")
+def audio_status(h):
+    h.send_json(h.app.audio.status())
+
+
+@route("POST", "/api/audio/start")
+def audio_start(h):
+    b = h.json()
+    ids = None
+    if b.get("disc_id") not in (None, ""):
+        try:
+            ids = [int(b["disc_id"])]
+        except (TypeError, ValueError):
+            raise HttpError(400, "Choose a movie first")
+        if not h.app.db.get_disc(ids[0]):
+            raise HttpError(404, "Movie not found")
+    try:
+        h.send_json(h.app.audio.start(ids))
+    except AudioError as exc:
+        raise HttpError(400, str(exc))
+
+
+@route("POST", "/api/audio/cancel")
+def audio_cancel(h):
+    h.send_json({"cancelled": h.app.audio.cancel()})
 
 
 @route("POST", "/api/password")

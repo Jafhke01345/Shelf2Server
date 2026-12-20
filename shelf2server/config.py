@@ -30,6 +30,8 @@ DEFAULTS = {
     "vobsub2srt_path": "",
     "ccextractor_path": "",
     "subs_auto": True,          # pull the English .en.srt out right after a movie is converted
+    "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH
+    "audio_norm_enabled": True,  # show the Normalize audio step; it only ever runs when you ask
     "compsniper_key": "",       # eBay sold prices (CompSniper): each person uses their own key
     "ebay_app_id": "",          # eBay Browse API fallback (current asking prices by UPC)
     "ebay_cert_id": "",

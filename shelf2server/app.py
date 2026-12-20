@@ -13,6 +13,7 @@ from .jellyfin import JellyfinClient, export_disc, root_for
 from .jfimport import JellyfinImport
 from .rip import RipService
 from .scanner import ScanService
+from .audio import AudioService
 from .subs import SubsService
 from .prices import PriceService
 from .sources import RateLimiter, SourceError, Tmdb, UpcItemDb, default_fetch
@@ -42,6 +43,7 @@ class App:
         self.rip = RipService(self)
         self.jfimport = JellyfinImport(self)
         self.subs = SubsService(self)
+        self.audio = AudioService(self)
         self.prices = PriceService(self)
         if start_workers:
             self.scanner.start()
@@ -53,6 +55,7 @@ class App:
     def close(self):
         self.rip.cancel()
         self.subs.cancel()
+        self.audio.cancel()
         self.prices.cancel()
         self.scanner.stop()
         if self.backups:

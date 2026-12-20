@@ -80,6 +80,18 @@ function checkDigitOk(c) {
 const poster = (url, cls = '') => url ? h('img', { src: url, alt: '', loading: 'lazy', class: cls }) : h('div', { class: 'ph ' + cls });
 const usd = n => n == null ? '' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const when = iso => { if (!iso) return ''; const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }); };
+const canNorm = x => !!(S.rip.audio_norm && S.rip.ffmpeg && x.kind === 'movie' && (x.converted_at || x.origin === 'jellyfin'));
+async function runAudio(id, after) {
+  await api('/api/audio/start', { method: 'POST', body: { disc_id: id } });
+  toast('Normalizing audio. This can take several minutes.');
+  const tick = async () => {
+    let j; try { j = (await api('/api/audio')).job; } catch (e) { return; }
+    if (j && j.status === 'running') { setTimeout(tick, 2000); return; }
+    const bad = j && (j.failed || j.none) ? (j.problems[0] || 'Could not add the track') : '';
+    toast(bad || 'Normalized audio track added', bad ? 'bad' : 'ok'); if (after) after(j);
+  };
+  tick();
+}
 const kindWord = k => k === 'sold' ? 'sold' : 'asking';
 const label = d => d.title + (d.year ? ' (' + d.year + ')' : '');
 
@@ -167,7 +179,7 @@ async function poll(now) {
 const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
-  clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); S.statHosts = [];
+  clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
   $('#view').replaceChildren();
@@ -528,7 +540,12 @@ function viewLibrary() {
     await api('/api/jellyfin/import', { method: 'POST' }); watchImport();
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
-  const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' });
+  const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' }), audioBox = h('div', { class: 'jfimport' });
+  const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
+    if (!await ask('Add a normalized stereo audio track to every converted movie that does not have one yet? The video and original audio are kept as they are, but each movie file is rewritten, which takes several minutes per movie and needs free space beside it.', 'Normalize')) return;
+    await api('/api/audio/start', { method: 'POST', body: {} }); S.audioWatched = true; watchAudio();
+  }) }, 'Normalize audio') : null;
+  if (audioBtn) actions.insertBefore(audioBtn, actions.querySelector('a'));
   const priceBtn = h('button', { title: 'Looks up sold prices for every movie that has no price yet or whose price is over 30 days old', onclick: guard(async () => {
     if (!S.prices || !(S.prices.compsniper || S.prices.ebay)) { toast('Add a CompSniper key or eBay keys in Settings first.', 'bad'); return; }
     try { await api('/api/prices/refresh', { method: 'POST', body: {} }); }
@@ -540,7 +557,7 @@ function viewLibrary() {
     S.priceWatched = true; watchPrices();
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, bulk, table, pager, valueBar));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, audioBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
@@ -580,6 +597,25 @@ function viewLibrary() {
     dlg.onclose = null; dlg.showModal();
   }
   watchPrices();
+  async function watchAudio() {
+    clearTimeout(S.audioTimer);
+    let j; try { j = (await api('/api/audio')).job; } catch (e) { return; }
+    if (S.view !== 'library' || !j) return;
+    const active = j.status === 'running';
+    audioBox.replaceChildren(...(active ? [h('div', { class: 'row small muted' }, 'Normalizing audio: ' + j.index + ' of ' + j.total + (j.current ? ' · ' + j.current : ''),
+      h('button', { class: 'sm', onclick: guard(async () => { await api('/api/audio/cancel', { method: 'POST', body: {} }); }) }, 'Stop')),
+      h('progress', { class: 'rip', max: Math.max(1, j.total), value: j.index, 'aria-label': 'Audio progress' })] : []));
+    if (active) { S.audioWatched = true; S.audioTimer = setTimeout(watchAudio, 2000); return; }
+    if (!S.audioWatched || S.audioSeen === j.started_at) return;
+    S.audioSeen = j.started_at; S.audioWatched = false; load();
+    const dlg = $('#dlg');
+    dlg.replaceChildren(h('h2', {}, j.status === 'cancelled' ? 'Audio normalization stopped' : 'Audio normalization finished'),
+      ...[h('p', {}, j.added + ' movies got a normalized track' + (j.none ? ', ' + j.none + ' skipped' : '') + (j.failed ? ', ' + j.failed + ' failed' : '') + '.'),
+        j.problems.length ? h('ul', { class: 'small' }, j.problems.slice(0, 30).map(t => h('li', {}, t))) : null,
+        h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => dlg.close() }, 'Close'))].filter(Boolean));
+    dlg.onclose = null; dlg.showModal();
+  }
+  watchAudio();
   function drawValue(v) {
     if (!v || !v.discs) { valueBar.replaceChildren(); return; }
     const parts = [h('div', { class: 'vtot' }, h('span', { class: 'vlabel' }, 'Collection value'), h('b', {}, v.priced ? usd(v.total) : '—'))];
@@ -619,6 +655,7 @@ function viewLibrary() {
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
       if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
+    if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
     const price = x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
       : h('div', { class: 'pprice none' }, 'No price yet');
     return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
@@ -626,6 +663,7 @@ function viewLibrary() {
       h('div', { class: 'pacts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'),
         S.rip.makemkv && x.kind === 'movie' && !x.converted_at && x.origin !== 'jellyfin' ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
         S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
+        canNorm(x) && !x.norm_at ? h('button', { class: 'sm', onclick: guard(() => runAudio(x.id, load)) }, 'Audio') : null,
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
   }
   function row(x) {
@@ -695,7 +733,7 @@ async function viewMovie(id) {
     });
     const has = d.price_median != null;
     const facts = [['Year', d.year], ['Runtime', d.runtime], ['Rating', d.rating], ['Genres', d.genres], ['Director', d.director], ['Cast', d.cast_names], ['UPC', d.upc], ['TMDB', d.tmdb_id ? 'TMDB-' + d.tmdb_id : 'No match'], ['Folder', d.folder]].filter(f => f[1]);
-    const chips = [d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
+    const chips = [d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
     const stat = (k, v) => h('div', { class: 'pstat' }, h('span', { class: 'vlabel' }, k), h('b', {}, v));
     const comps = d.comps || [];
     const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Price'),
@@ -715,7 +753,9 @@ async function viewMovie(id) {
           d.plot ? h('p', {}, d.plot) : null,
           h('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v))])),
           h('div', { class: 'row' }, h('button', { onclick: () => editDisc(d, () => viewMovie(String(d.id))) }, 'Edit details'),
-            S.rip.makemkv && d.kind === 'movie' && !d.converted_at && d.origin !== 'jellyfin' ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null))),
+            S.rip.makemkv && d.kind === 'movie' && !d.converted_at && d.origin !== 'jellyfin' ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null,
+            canNorm(d) && !d.norm_at ? h('button', { title: 'Adds a second audio track normalized to -16 LUFS; the original stays', onclick: guard(() => runAudio(d.id, () => { if (S.view === 'movie') viewMovie(String(d.id)); })) }, 'Normalize audio') : null),
+          d.norm_note ? h('p', { class: 'muted small' }, 'Audio: ' + d.norm_note) : null)),
       priceCard);
   };
   draw(d);
@@ -803,6 +843,17 @@ async function viewSettings() {
         const ch = { price_auto: priceAuto.checked }; [csKey, ebId, ebCert].forEach(i => { if (!i.input.disabled) ch[i.key] = i.input.value; });
         await api('/api/config', { method: 'PUT', body: ch }); S.prices = (await api('/api/state')).prices; toast('Saved', 'ok'); viewSettings();
       }) }, 'Save'), t('compsniper'), t('ebay')), m1); })());
+  const ffPath = h('input', { value: c.ffmpeg_path || '', placeholder: 'Leave blank to find ffmpeg automatically' });
+  const normOn = h('input', { type: 'checkbox' }); normOn.checked = c.audio_norm_enabled !== false;
+  const audioCard = h('div', { class: 'card' }, h('h2', {}, 'Audio normalization (FFmpeg)'),
+    h('p', { class: 'muted small' }, 'Optional. Adds a second audio track to a finished movie so loud scenes and quiet dialogue are evened out (dynaudnorm), then the whole track is set to the same loudness as every other movie, -16 LUFS (loudnorm). It is AAC stereo, which iPhones, iPads, Apple TV and smart TVs play directly without Jellyfin transcoding. Your video, original audio, subtitles and chapters are not changed and the new track is not the default: pick it in the player. It only runs when you press Normalize audio. Needs FFmpeg (ffmpeg and ffprobe, package ffmpeg); on EndeavourOS: sudo pacman -S ffmpeg.'),
+    h('div', { class: 'row' }, h('span', { class: 'chip ' + (S.rip.ffmpeg ? 'ok' : 'review') }, S.rip.ffmpeg ? 'FFmpeg found' : 'FFmpeg not found')),
+    h('label', { class: 'row' }, normOn, ' Show the Normalize audio buttons'),
+    h('label', {}, 'ffmpeg path'), ffPath,
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
+      await api('/api/config', { method: 'PUT', body: { audio_norm_enabled: normOn.checked, ffmpeg_path: ffPath.value } });
+      S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); viewSettings();
+    }) }, 'Save')));
   view.replaceChildren(
     h('h2', {}, 'Settings'),
     h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
@@ -813,7 +864,7 @@ async function viewSettings() {
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
-    priceCard, ripCard, subsSet,
+    priceCard, ripCard, subsSet, audioCard,
     h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
     h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, c.password_set ? 'A password is set.' : 'No password. Set one before letting other devices on your network use this.'),
       h('div', { class: 'row' }, c.password_set ? pwCur : null, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: pwNew.value } }); toast('Password updated', 'ok'); viewSettings(); }) }, c.password_set ? 'Change' : 'Set password'),

@@ -7,7 +7,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-USER_AGENT = "Shelf2Server/1.5.0 (+self-hosted)"
+USER_AGENT = "Shelf2Server/1.6.0 (+self-hosted)"
 
 
 class SourceError(Exception):

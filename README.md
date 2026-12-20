@@ -67,6 +67,16 @@ Optional. Each movie gets a **median price**, shown on its Library card, and the
 - A price is looked up automatically after each scan (turn this off in Settings) and **Update prices** in the Library refreshes the whole collection, skipping prices under 30 days old. It stops if CompSniper reports your quota is used up. A failed lookup never removes an earlier price.
 - Very high or low outliers are trimmed when there are enough sales. Keys stay on the server and are never sent to the browser. Check each service's own terms and plan limits; you pay for your own usage.
 
+## Audio normalization (FFmpeg)
+
+Optional, and it only runs when you press **Normalize audio** (per movie from a card or the movie page, or for every converted movie from the Library). It adds a **second audio track** to the movie file; nothing is replaced:
+
+1. the movie's main audio is mixed down to stereo, so loudness is measured on what a TV or phone really plays
+2. `dynaudnorm` (Dynamic Audio Normalizer) lifts quiet dialogue and tames sudden loud scenes inside the movie
+3. `loudnorm` (EBU R128) sets the whole track to -16 LUFS, so every movie starts at about the same volume (this is a single pass, so expect it to land within roughly a decibel of the target)
+
+The new track is AAC stereo at 192 kbps, named "Normalized (-16 LUFS)", and is not flagged as default; pick it in Jellyfin's audio menu. AAC stereo is what iPhones, iPads, Apple TV and the common smart-TV apps play directly, so Jellyfin does not have to transcode it. The video, original audio, subtitles, chapters and attachments are copied untouched. The file is rewritten beside itself as `.part` and swapped in only after ffprobe confirms the new track exists, so a failure or a Stop leaves your original alone. MKV only; it needs free space about the size of the movie. Needs FFmpeg (`sudo pacman -S ffmpeg` on EndeavourOS). The whole feature can be switched off in Settings.
+
 ## English subtitles (MKVToolNix)
 
 After a movie is ripped or converted, the app pulls out its English subtitles and saves them as `Movie Name (Year) [tmdbid-N].en.srt` next to the video, where Jellyfin finds them on its next library scan. It follows this pipeline, running each tool as a separate process:
@@ -127,7 +137,7 @@ This project is open about the services it relies on, because a product built on
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 196 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 219 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 
@@ -142,6 +152,7 @@ shelf2server/
   jfimport.py     writes .nfo and posters into movies Jellyfin already has
   rip.py          MakeMKV and HandBrake wrapper
   subs.py         subtitle extraction (mkvmerge, mkvextract, vobsub2srt, ccextractor)
+  audio.py        FFmpeg audio normalization (adds a second -16 LUFS track)
   prices.py       CompSniper and eBay price lookups, medians, collection value
   db.py           SQLite schema, migrations and queries
   backup.py       backups, rotation, restore
@@ -153,7 +164,7 @@ shelf2server/
 
 ### API
 
-JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`.
+JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`.
 
 ## Troubleshooting
 

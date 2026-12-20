@@ -56,6 +56,20 @@ if __name__ == "__main__":
                 app.db.mark_exported(d["id"])
             if state == "done":
                 app.db.set_jellyfin_flags({("movie", tid)})
+    if os.environ.get("DEV_AUDIO"):  # fake ffmpeg/ffprobe and a real (tiny) video file for the first demo movie
+        from pathlib import Path
+        from tests.test_audio import FFMPEG, FFPROBE
+        from tests.test_rip import write_exec
+        b = Path(tempfile.mkdtemp())
+        write_exec(b / "ffmpeg", FFMPEG)
+        write_exec(b / "ffprobe", FFPROBE)
+        os.environ["AUD_MODE"] = "two"
+        app.config.update({"ffmpeg_path": str(b / "ffmpeg")})
+        for disc in app.db.all_discs():
+            if disc["converted_at"]:
+                v = b / (disc["title"] + ".mkv")
+                v.write_bytes(b"V" * 100)
+                app.db.mark_converted(disc["id"], "remux", str(v))
     if os.environ.get("DEV_PRICES"):  # fake CompSniper so prices can be tried without keys
         app.config.update({"compsniper_key": "cs_dev"})
         for t, y, v in (("Beetlejuice", 1988, (6, 8, 9, 11)), ("Blade Runner", 1982, (9, 12, 14)), ("Dune", 2021, (5, 6, 8)), ("Alien", 1979, (12, 15, 18)),

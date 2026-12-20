@@ -66,6 +66,11 @@ MIGRATIONS = [
     ALTER TABLE discs ADD COLUMN subs_note TEXT NOT NULL DEFAULT '';
     ALTER TABLE discs ADD COLUMN video_path TEXT NOT NULL DEFAULT '';
     """,
+    # Audio: norm_at = the movie carries a normalized (-16 LUFS) second audio track.
+    """
+    ALTER TABLE discs ADD COLUMN norm_at TEXT;
+    ALTER TABLE discs ADD COLUMN norm_note TEXT NOT NULL DEFAULT '';
+    """,
     # Prices: median/mean/low/high in US dollars, where they came from, and the listings behind them (JSON).
     """
     ALTER TABLE discs ADD COLUMN price_median REAL;
@@ -233,7 +238,7 @@ class Database:
         self._changed()
 
     def mark_converted(self, disc_id, preset="", video=""):
-        self._run("UPDATE discs SET converted_at=?,pending_mkv='',convert_preset=?,video_path=?,subs_at=NULL,subs_note='',updated_at=? WHERE id=?",
+        self._run("UPDATE discs SET converted_at=?,pending_mkv='',convert_preset=?,video_path=?,subs_at=NULL,subs_note='',norm_at=NULL,norm_note='',updated_at=? WHERE id=?",
                   (now(), preset, video or "", now(), disc_id))
         self._changed()
 
@@ -241,6 +246,13 @@ class Database:
         self._run("UPDATE discs SET subs_at=?,subs_note=?,updated_at=? WHERE id=?",
                   (now() if done else None, note or "", now(), disc_id))
         self._changed()
+
+    def mark_norm(self, disc_id, done, note=""):
+        self._run("UPDATE discs SET norm_at=?,norm_note=?,updated_at=? WHERE id=?", (now() if done else None, note or "", now(), disc_id))
+        self._changed()
+
+    def waiting_for_norm(self):
+        return self._all("SELECT id,title,year FROM discs WHERE converted_at IS NOT NULL AND norm_at IS NULL AND kind='movie' ORDER BY converted_at")
 
     def set_video_path(self, disc_id, path):
         self._run("UPDATE discs SET video_path=? WHERE id=?", (path or "", disc_id))
