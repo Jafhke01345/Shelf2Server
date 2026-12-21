@@ -28,6 +28,23 @@ It opens http://localhost:8000. Then:
 
 Your data lives in `./data` (change with `--data-dir` or `UPC_DATA_DIR`).
 
+## Linux, macOS and Windows
+
+Needs Python 3.9 or newer. Get it from python.org, `brew install python` on a Mac, or `winget install Python.Python.3.12` on Windows. Then start the app with the command above, `start.bat` (Windows) or `./start.sh` (Linux, macOS). On Windows the command is `python -m shelf2server` (or `py -3 -m shelf2server`).
+
+The first-run setup guide (and Settings, Check my setup) lists the optional programs and the install command for your system:
+
+| Program | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| MakeMKV | your distro's package or makemkv.com | download from makemkv.com | `winget install -e --id GuinpinSoft.MakeMKV` |
+| HandBrake CLI | `handbrake-cli` package | `brew install handbrake` | `winget install -e --id HandBrake.HandBrake.CLI` |
+| MKVToolNix | `mkvtoolnix` package | `brew install mkvtoolnix` | `winget install -e --id MoritzBunkus.MKVToolNix` |
+| FFmpeg | `ffmpeg` package | `brew install ffmpeg` | `winget install -e --id Gyan.FFmpeg` |
+
+Programs are found on the PATH, then in their usual install folders (for example `/Applications/MakeMKV.app` on a Mac and `C:\Program Files (x86)\MakeMKV` on Windows). If one is somewhere else, set its path in Settings (Advanced). vobsub2srt and ccextractor, used only for picture-based subtitles, are mostly Linux tools.
+
+**How well this is tested.** GitHub runs the test suite on Linux, Windows and macOS for every change. The scanning, library, database, Jellyfin, prices, setup and web code are tested on all three. The ripping, subtitle and audio tests use stand-in programs that only run on Linux and macOS, so on Windows 86 of those tests are skipped; on Windows and macOS those features are checked by code review and the real FFmpeg test on Linux, not on a real disc drive. Please report anything that breaks. Docker cannot see a disc drive on macOS or Windows, so use the Python install there if you want to rip.
+
 ### Docker
 
 ```
@@ -83,7 +100,7 @@ Optional, and it only runs when you press **Normalize audio** (per movie from a 
 2. `dynaudnorm` (Dynamic Audio Normalizer) lifts quiet dialogue and tames sudden loud scenes inside the movie
 3. `loudnorm` (EBU R128) sets the whole track to -16 LUFS, so every movie starts at about the same volume (this is a single pass, so expect it to land within roughly a decibel of the target)
 
-The new track is AAC stereo at 192 kbps, named "Normalized (-16 LUFS)", and is not flagged as default; pick it in Jellyfin's audio menu. AAC stereo is what iPhones, iPads, Apple TV and the common smart-TV apps play directly, so Jellyfin does not have to transcode it. The video, original audio, subtitles, chapters and attachments are copied untouched. The file is rewritten beside itself as `.part` and swapped in only after ffprobe confirms the new track exists, so a failure or a Stop leaves your original alone. MKV only; it needs free space about the size of the movie. Needs FFmpeg (`sudo pacman -S ffmpeg` on EndeavourOS). The whole feature can be switched off in Settings.
+The new track is AAC stereo at 192 kbps, named "Normalized (-16 LUFS)", and is not flagged as default; pick it in Jellyfin's audio menu. AAC stereo is what iPhones, iPads, Apple TV and the common smart-TV apps play directly, so Jellyfin does not have to transcode it. The video, original audio, subtitles, chapters and attachments are copied untouched. The file is rewritten beside itself as `.part` and swapped in only after ffprobe confirms the new track exists, so a failure or a Stop leaves your original alone. MKV only; it needs free space about the size of the movie. Needs FFmpeg (the setup guide shows the install command for your system). The whole feature can be switched off in Settings.
 
 ## English subtitles (MKVToolNix)
 
@@ -94,7 +111,7 @@ After a movie is ripped or converted, the app pulls out its English subtitles an
 3. Text subtitles (SubRip) are renamed to `.en.srt`. DVD picture subtitles (an `.idx` and `.sub` pair) are converted to text with `vobsub2srt --tesseract-lang eng <base name without extension>`. If the video has no subtitle track and `ccextractor` is installed, it tries the closed captions in the video with `ccextractor <video> -out=srt -o <file>` (ccextractor lists Matroska as an input format, but whether it finds captions inside a given MakeMKV rip depends on the disc and the ccextractor version).
 4. Work files use fixed names in a private temp folder, so spaces and brackets in folder names are never a problem. Temporary files are removed and the `.en.srt` is placed beside the video.
 
-Install with `sudo pacman -S mkvtoolnix-cli` (vobsub2srt and ccextractor are optional; vobsub2srt also needs tesseract language data). Settings has the paths and an automatic on/off switch. The Dashboard and Rip pages have an **Extract subtitles** button for movies still waiting, and each Library card has a **Subtitles** button. An `.en.srt` you made yourself (for example with Whisper) is never replaced and counts as done the next time you press the button. If extraction fails or finds nothing, the movie stays in the "needs subtitles" count and the reason shows when you hover its tag. A subtitle problem never fails the movie itself. PGS (Blu-ray picture) subtitles are not converted.
+Install MKVToolNix (see the setup guide; on Arch it is `sudo pacman -S mkvtoolnix-cli`). vobsub2srt and ccextractor are optional; vobsub2srt also needs tesseract language data). Settings has the paths and an automatic on/off switch. The Dashboard and Rip pages have an **Extract subtitles** button for movies still waiting, and each Library card has a **Subtitles** button. An `.en.srt` you made yourself (for example with Whisper) is never replaced and counts as done the next time you press the button. If extraction fails or finds nothing, the movie stays in the "needs subtitles" count and the reason shows when you hover its tag. A subtitle problem never fails the movie itself. PGS (Blu-ray picture) subtitles are not converted.
 
 ## Ripping discs (MakeMKV and HandBrake)
 
@@ -145,7 +162,7 @@ This project is open about the services it relies on, because a product built on
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 234 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 237 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 

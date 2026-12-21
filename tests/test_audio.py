@@ -84,7 +84,7 @@ class Pure(unittest.TestCase):
     def test_command_adds_a_second_non_default_track_and_keeps_everything_else(self):
         streams = [{"language": "fre", "default": False}, {"language": "eng", "default": True}]
         cmd = audio.build_command("/usr/bin/ffmpeg", Path("/m/A (1) [x].mkv"), Path("/m/A (1) [x].mkv.part"), streams)
-        self.assertEqual(cmd[cmd.index("-i") + 1], "/m/A (1) [x].mkv")           # one argument, spaces and brackets intact
+        self.assertEqual(cmd[cmd.index("-i") + 1], str(Path("/m/A (1) [x].mkv")))   # one argument, spaces and brackets intact
         self.assertEqual(cmd[cmd.index("-map") + 1], "0")                         # everything is carried over
         self.assertIn("0:a:1", cmd)                                               # the default (English) track is the source
         self.assertEqual(cmd[cmd.index("-c") + 1], "copy")
@@ -93,7 +93,7 @@ class Pure(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("-filter:a:2") + 1], audio.CHAIN)
         self.assertEqual(cmd[cmd.index("-disposition:a:2") + 1], "0")
         self.assertIn("language=eng", cmd)
-        self.assertEqual(cmd[-3:], ["-f", "matroska", "/m/A (1) [x].mkv.part"])
+        self.assertEqual(cmd[-3:], ["-f", "matroska", str(Path("/m/A (1) [x].mkv.part"))])
         self.assertNotIn("-ac", cmd)
 
 

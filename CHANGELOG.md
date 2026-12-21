@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.8.0
+
+- macOS and Windows: programs are also searched for in their usual install folders (MakeMKV, HandBrake, MKVToolNix and FFmpeg), the setup guide shows verified Homebrew and winget commands, and ffprobe is found beside ffmpeg on Windows.
+- CI now runs the tests on Windows and macOS as well as Linux. Stand-in-program tests are skipped on Windows. 237 tests.
+
 ## 1.7.0
 
 - Simple and Advanced interface. New installs start Simple (Scan, Review, Library, Settings, essential buttons only); an existing library stays Advanced. Switch in Settings.

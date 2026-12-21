@@ -150,7 +150,7 @@ class Pipeline(RipCase):
         self.assertEqual(job["status"], "done", job)
         final = self.movies / self.folder / "Beetlejuice (1988).mkv"
         self.assertEqual(final.read_bytes(), b"M" * 2000)
-        self.assertEqual(job["output"], str(final))
+        self.assertEqual(os.path.realpath(job["output"]), os.path.realpath(str(final)))     # macOS temp dirs are symlinks
         self.assertTrue((self.movies / self.folder / "movie.nfo").exists())
         self.assertTrue((self.movies / self.folder / "poster.jpg").exists())
         self.assertFalse(list((self.movies / self.folder).glob("*.part")))
