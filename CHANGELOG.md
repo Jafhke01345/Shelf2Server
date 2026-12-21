@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.9.0
+
+- Folder cleanup (Library, Advanced mode: **Tidy folders**). Gives every movie in your Movies folder its own folder named `Title (Year) [tmdbid-N]` and moves its subtitles and same-named files (poster, artwork) in with it. Video file names are kept. Nothing is overwritten.
+- Movies are identified from your Jellyfin library first, then from the file name checked against TMDB. Anything it is not sure about is skipped and listed, never guessed.
+- Folders that already hold one movie (or versions of the same movie) are left alone.
+- Settings: "Show a preview and wait for Apply" (on by default). Every run writes an undo file and the Library shows an **Undo** button for the last cleanup.
+- Fixed: POST requests to the cleanup routes now consume their body so keep-alive connections stay healthy. 263 tests.
+
 ## 1.8.0
 
 - macOS and Windows: programs are also searched for in their usual install folders (MakeMKV, HandBrake, MKVToolNix and FFmpeg), the setup guide shows verified Homebrew and winget commands, and ffprobe is found beside ffmpeg on Windows.

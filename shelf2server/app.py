@@ -15,6 +15,7 @@ from .rip import RipService
 from .scanner import ScanService
 from .audio import AudioService
 from .subs import SubsService
+from .tidy import TidyService
 from .prices import PriceService
 from .sources import RateLimiter, SourceError, Tmdb, UpcItemDb, default_fetch
 
@@ -44,6 +45,7 @@ class App:
         self.jfimport = JellyfinImport(self)
         self.subs = SubsService(self)
         self.audio = AudioService(self)
+        self.tidy = TidyService(self)
         self.prices = PriceService(self)
         if self.config.get("ui_mode") not in ("simple", "advanced"):
             # New installs start simple; an existing library keeps the full interface it already has.
@@ -60,6 +62,7 @@ class App:
         self.rip.cancel()
         self.subs.cancel()
         self.audio.cancel()
+        self.tidy.cancel()
         self.prices.cancel()
         self.scanner.stop()
         if self.backups:

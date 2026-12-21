@@ -254,6 +254,10 @@ class Database:
     def waiting_for_norm(self):
         return self._all("SELECT id,title,year FROM discs WHERE converted_at IS NOT NULL AND norm_at IS NULL AND kind='movie' ORDER BY converted_at")
 
+    def repoint_video(self, old, new):
+        """A movie file moved: keep the recorded video path in step."""
+        self._run("UPDATE discs SET video_path=? WHERE video_path=?", (new, old))
+
     def set_video_path(self, disc_id, path):
         self._run("UPDATE discs SET video_path=? WHERE id=?", (path or "", disc_id))
 

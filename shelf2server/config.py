@@ -30,6 +30,7 @@ DEFAULTS = {
     "vobsub2srt_path": "",
     "ccextractor_path": "",
     "subs_auto": True,          # pull the English .en.srt out right after a movie is converted
+    "tidy_preview": True,        # folder cleanup shows a preview and waits for Apply
     "ui_mode": "",              # "simple" or "advanced"; blank = choose on first start
     "setup_done": False,        # the first-run setup guide has been closed
     "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH

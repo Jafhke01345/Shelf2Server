@@ -23,6 +23,7 @@ from .prices import FRESH_DAYS, default_query
 from .rip import RipError
 from . import setup
 from .audio import AudioError
+from .tidy import TidyError
 from .subs import SubsError
 from .sources import SourceError
 
@@ -261,6 +262,45 @@ def audio_start(h):
 @route("POST", "/api/audio/cancel")
 def audio_cancel(h):
     h.send_json({"cancelled": h.app.audio.cancel()})
+
+
+# ---------------------------------------------------------------- folder cleanup
+@route("GET", "/api/tidy")
+def tidy_status(h):
+    h.send_json(h.app.tidy.status())
+
+
+@route("POST", "/api/tidy/start")
+def tidy_start(h):
+    b = h.json()
+    try:
+        h.send_json(h.app.tidy.start(apply=bool(b.get("apply"))))
+    except TidyError as exc:
+        raise HttpError(400, str(exc))
+
+
+@route("POST", "/api/tidy/apply")
+def tidy_apply(h):
+    h.json()
+    try:
+        h.send_json(h.app.tidy.apply())
+    except TidyError as exc:
+        raise HttpError(400, str(exc))
+
+
+@route("POST", "/api/tidy/cancel")
+def tidy_cancel(h):
+    h.json()
+    h.send_json({"cancelled": h.app.tidy.cancel()})
+
+
+@route("POST", "/api/tidy/undo")
+def tidy_undo(h):
+    h.json()
+    try:
+        h.send_json(h.app.tidy.undo())
+    except TidyError as exc:
+        raise HttpError(400, str(exc))
 
 
 @route("POST", "/api/password")

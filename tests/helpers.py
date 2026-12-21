@@ -34,7 +34,8 @@ UPC_ITEMS = {
     "025192225628": "E.T. the Extra-Terrestrial (Widescreen Collector's Edition) [DVD]",
     "012345678905": "The Italian Job (DVD)",
 }
-SEARCH = {"beetlejuice": [BEETLE, SEQUEL], "e.t. the extra-terrestrial": [ET], "the italian job": [JOB69, JOB03]}
+MATRIX = {"id": 603, "title": "The Matrix", "original_title": "The Matrix", "release_date": "1999-03-31", "poster_path": "/mx.jpg", "overview": "Red pill."}
+SEARCH = {"the matrix": [MATRIX], "beetlejuice": [BEETLE, SEQUEL], "e.t. the extra-terrestrial": [ET], "the italian job": [JOB69, JOB03]}
 
 
 class FakeWeb:

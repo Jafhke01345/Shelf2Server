@@ -132,6 +132,22 @@ Neither program is bundled. Whether you may rip a disc depends on where you live
 Movies only for now; TV discs with several episodes are planned.
 The rip code is tested against stand-ins that print MakeMKV's and HandBrake's documented output, and has not yet been run on a real disc, so please report anything odd.
 
+## Folder cleanup
+
+Library, Advanced mode, **Tidy folders**. If your Movies folder is one big pile of videos with their subtitles next to them, this gives every movie the layout Jellyfin likes:
+
+```
+Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999).mkv
+Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999).en.srt
+Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
+```
+
+- Scope: every video found under the Movies folder you set in Settings (not the rest of the disk). Needs your TMDB key.
+- Matching: your Jellyfin library first (if connected), then the file name checked against TMDB. If it is not sure, or the year does not fit, the file is skipped and listed with the reason.
+- Safe by default: a preview shows what would move and nothing changes until you press Apply (Settings: "Show a preview and wait for Apply"). Original file names are kept, files are never overwritten, and a folder that already holds one movie is left alone.
+- Undo: every run saves an undo file in `data/tidy` (the newest 20 are kept) and the Library shows an Undo button. Files that changed since are left where they are.
+- Afterwards run a library scan in Jellyfin so it sees the new folders. Jellyfin may treat moved files as new items, so watched marks could need checking.
+
 ## Backups and moving to another computer
 
 - A backup is made every day and after every 25 changes; the newest 14 are kept in `data/backups`. Change this in `config.json` (`backup_keep`, `backup_every_changes`).
@@ -162,7 +178,7 @@ This project is open about the services it relies on, because a product built on
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 237 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 263 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 
@@ -179,6 +195,7 @@ shelf2server/
   subs.py         subtitle extraction (mkvmerge, mkvextract, vobsub2srt, ccextractor)
   setup.py        the setup check list and install hints
   audio.py        FFmpeg audio normalization (adds a second -16 LUFS track)
+  tidy.py         folder cleanup: one folder per movie, with preview and undo
   prices.py       CompSniper and eBay price lookups, medians, collection value
   db.py           SQLite schema, migrations and queries
   backup.py       backups, rotation, restore
@@ -190,7 +207,7 @@ shelf2server/
 
 ### API
 
-JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`, `POST /api/process`, `GET /api/setup`.
+JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`, `POST /api/process`, `GET /api/setup`, `GET /api/tidy`, `POST /api/tidy/start|apply|cancel|undo`.
 
 ## Troubleshooting
 

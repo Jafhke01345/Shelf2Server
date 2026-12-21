@@ -550,6 +550,16 @@ function viewLibrary() {
     await api('/api/jellyfin/import', { method: 'POST' }); watchImport();
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
+  const tidyBox = h('div', { class: 'jfimport' });
+  const tidyBtn = h('button', { 'data-adv': '1', title: 'Gives every movie in your Movies folder its own folder (Title (Year) [tmdbid-N]) and moves its subtitles and same-named files in with it. File names are kept.', onclick: guard(async () => {
+    if (S.config.tidy_preview) await api('/api/tidy/start', { method: 'POST', body: { apply: false } });
+    else {
+      if (!await ask('Give every movie in your Movies folder its own folder now? Videos, subtitles and same-named files are moved, never overwritten or renamed, and an undo file is saved so you can reverse it.', 'Tidy folders')) return;
+      await api('/api/tidy/start', { method: 'POST', body: { apply: true } });
+    }
+    S.tidyWatched = true; watchTidy();
+  }) }, 'Tidy folders');
+  actions.insertBefore(tidyBtn, actions.querySelector('a'));
   const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' }), audioBox = h('div', { class: 'jfimport' });
   const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { 'data-adv': '1', title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
     if (!await ask('Add a normalized stereo audio track to every converted movie that does not have one yet? The video and original audio are kept as they are, but each movie file is rewritten, which takes several minutes per movie and needs free space beside it.', 'Normalize')) return;
@@ -568,7 +578,7 @@ function viewLibrary() {
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
   if (!adv()) actions.querySelectorAll('[data-adv]').forEach(e => e.remove());
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, audioBox, bulk, table, pager, valueBar));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
@@ -627,6 +637,34 @@ function viewLibrary() {
     dlg.onclose = null; dlg.showModal();
   }
   watchAudio();
+  async function watchTidy() {
+    clearTimeout(S.tidyTimer);
+    let st; try { st = await api('/api/tidy'); } catch (e) { return; }
+    if (S.view !== 'library') return;
+    const j = st.job, active = j && ['scanning', 'matching', 'applying'].includes(j.status);
+    const undo = st.undo && !active ? h('div', { class: 'row small muted' }, 'Last folder cleanup: ' + st.undo.moved + ' files moved, ' + st.undo.when + '.',
+      h('button', { class: 'sm', onclick: guard(async () => {
+        if (!await ask('Put every file from the last folder cleanup back where it was? Anything that has changed since is left alone and listed.', 'Undo cleanup')) return;
+        const r = await api('/api/tidy/undo', { method: 'POST', body: {} });
+        toast('Put back ' + r.restored + ' files' + (r.problems.length ? '. ' + r.problems[0] : ''), r.problems.length ? 'bad' : 'ok'); load(); watchTidy();
+      }) }, 'Undo')) : null;
+    tidyBox.replaceChildren(...(active ? [h('div', { class: 'row small muted' }, (j.status === 'applying' ? 'Moving files: ' : 'Checking movies: ') + j.done + ' of ' + j.total + (j.message ? ' · ' + j.message : ''),
+      h('button', { class: 'sm', onclick: guard(async () => { await api('/api/tidy/cancel', { method: 'POST', body: {} }); }) }, 'Stop')),
+      h('progress', { class: 'rip', max: Math.max(1, j.total), value: j.done, 'aria-label': 'Folder cleanup progress' })] : [undo]).filter(Boolean));
+    if (active) { S.tidyWatched = true; S.tidyTimer = setTimeout(watchTidy, 1200); return; }
+    if (!S.tidyWatched || !j) return;
+    const dlg = $('#dlg'), close = () => { S.tidyWatched = false; dlg.close(); watchTidy(); };
+    if (j.status === 'ready') { S.tidyWatched = true; showTidyPreview(st, close, () => guard(async () => { dlg.close(); await api('/api/tidy/apply', { method: 'POST', body: {} }); S.tidyWatched = true; watchTidy(); })()); return; }
+    S.tidyWatched = false; load();
+    const probs = (j.problems || []).slice(0, 30);
+    dlg.replaceChildren(h('h2', {}, j.status === 'failed' ? 'Folder cleanup failed' : 'Folder cleanup finished'),
+      ...[j.status === 'failed' ? h('p', { class: 'msg bad' }, j.error) : h('p', {}, j.message + (j.skipped ? '. ' + j.skipped + ' skipped.' : '.') + ' Run a library scan in Jellyfin so it sees the new folders.'),
+        j.status === 'done' && !j.files && j.organized ? h('p', { class: 'muted small' }, j.organized + ' folders already hold one movie and were left alone.') : null,
+        probs.length ? h('ul', { class: 'small' }, probs.map(t => h('li', {}, t))) : null,
+        h('div', { class: 'row' }, h('button', { class: 'primary', onclick: close }, 'Close'))].filter(Boolean));
+    dlg.onclose = null; dlg.showModal();
+  }
+  watchTidy();
   function drawValue(v) {
     if (!v || !v.discs || !(hasPrices() || v.priced)) { valueBar.replaceChildren(); return; }
     const parts = [h('div', { class: 'vtot' }, h('span', { class: 'vlabel' }, 'Collection value'), h('b', {}, v.priced ? usd(v.total) : '—'))];
@@ -775,6 +813,23 @@ async function viewMovie(id) {
   draw(d);
 }
 
+/* ---------- folder cleanup preview ---------- */
+function showTidyPreview(st, close, apply) {
+  const j = st.job, dlg = $('#dlg'), plan = st.plan || [];
+  const moves = plan.filter(g => g.status === 'move'), skips = plan.filter(g => g.status === 'skip');
+  const rel = p => p.split(/[\\/]/).pop();
+  dlg.replaceChildren(h('h2', {}, 'Folder cleanup preview'),
+    ...[h('p', {}, j.to_move ? j.to_move + ' movies will get their own folder' + (j.skipped ? '; ' + j.skipped + ' will be skipped' : '') + (j.organized ? '; ' + j.organized + ' folders already hold one movie and are left alone' : '') + '. Nothing has moved yet.'
+        : 'Nothing needs moving.' + (j.skipped ? ' ' + j.skipped + ' files could not be matched.' : '')),
+      moves.length ? h('div', { class: 'tidylist' }, moves.map(g => h('details', {}, h('summary', {}, h('b', {}, g.folder), ' ', h('span', { class: 'muted small' }, g.moves.length + ' file' + (g.moves.length === 1 ? '' : 's') + ' · matched by ' + g.source)),
+        h('ul', { class: 'small' }, g.moves.map(m => h('li', {}, rel(m.from) + (m.kind === 'video' ? '' : ' (' + m.kind + ')'))), g.reason ? h('li', { class: 'msg bad' }, g.reason) : null)))) : null,
+      skips.length ? h('details', {}, h('summary', {}, skips.length + ' skipped'), h('ul', { class: 'small' }, skips.slice(0, 60).map(g => h('li', {}, g.title + ': ' + g.reason)))) : null,
+      st.plan_truncated ? h('p', { class: 'muted small' }, 'Showing the first ' + plan.length + '; the rest are handled the same way.') : null,
+      h('p', { class: 'muted small' }, 'File names are kept. Nothing is overwritten. An undo file is saved when you apply.'),
+      h('div', { class: 'row' }, j.to_move ? h('button', { class: 'primary', onclick: apply }, 'Apply (' + j.to_move + ' movies)') : null, h('button', { onclick: close }, j.to_move ? 'Cancel' : 'Close'))].filter(Boolean));
+  dlg.onclose = null; dlg.showModal();
+}
+
 /* ---------- setup guide ---------- */
 async function viewSetup() {
   const view = $('#view');
@@ -883,6 +938,11 @@ async function viewSettings() {
         const ch = { price_auto: priceAuto.checked }; [csKey, ebId, ebCert].forEach(i => { if (!i.input.disabled) ch[i.key] = i.input.value; });
         await api('/api/config', { method: 'PUT', body: ch }); S.prices = (await api('/api/state')).prices; toast('Saved', 'ok'); viewSettings();
       }) }, 'Save'), t('compsniper'), t('ebay')), m1); })());
+  const tidyPrev = h('input', { type: 'checkbox' }); tidyPrev.checked = c.tidy_preview !== false;
+  tidyPrev.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { tidy_preview: tidyPrev.checked } }); toast(tidyPrev.checked ? 'Cleanup will show a preview first' : 'Cleanup will run as soon as you confirm', 'ok'); });
+  const tidyCard = h('div', { class: 'card' }, h('h2', {}, 'Folder cleanup'),
+    h('p', { class: 'muted small' }, 'The Tidy folders button in the Library gives every movie in your Movies folder its own folder, named Title (Year) [tmdbid-N], and moves its subtitles and same-named files in with it. Video names are kept, nothing is overwritten, folders that already hold one movie are left alone, and every run can be undone.'),
+    h('label', { class: 'row' }, tidyPrev, ' Show a preview and wait for Apply before moving any files'));
   const ffPath = h('input', { value: c.ffmpeg_path || '', placeholder: 'Leave blank to find ffmpeg automatically' });
   const normOn = h('input', { type: 'checkbox' }); normOn.checked = c.audio_norm_enabled !== false;
   const audioCard = h('div', { class: 'card' }, h('h2', {}, 'Audio normalization (FFmpeg)'),
@@ -912,7 +972,7 @@ async function viewSettings() {
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
-    ...(adv() ? [priceCard, ripCard, subsSet, audioCard] : []),
+    ...(adv() ? [tidyCard, priceCard, ripCard, subsSet, audioCard] : []),
     h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
     h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, c.password_set ? 'A password is set.' : 'No password. Set one before letting other devices on your network use this.'),
       h('div', { class: 'row' }, c.password_set ? pwCur : null, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: pwNew.value } }); toast('Password updated', 'ok'); viewSettings(); }) }, c.password_set ? 'Change' : 'Set password'),
