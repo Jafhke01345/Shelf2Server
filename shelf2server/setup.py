@@ -3,6 +3,7 @@
 Every check says whether it is needed or optional, and what it unlocks, in plain words. Nothing here changes anything.
 Install commands are only given where the package name is well known; otherwise the hint says what to search for."""
 import os
+import sys
 
 # package manager family -> command per tool. Missing entries fall back to a search hint.
 INSTALL = {
@@ -11,12 +12,20 @@ INSTALL = {
     "debian": {"handbrake": "sudo apt install handbrake-cli", "mkvtoolnix": "sudo apt install mkvtoolnix", "ffmpeg": "sudo apt install ffmpeg",
                "ccextractor": "sudo apt install ccextractor"},
     "fedora": {"mkvtoolnix": "sudo dnf install mkvtoolnix", "ffmpeg": "sudo dnf install ffmpeg"},
+    # MakeMKV has no Homebrew install (its cask is disabled), so it is a download from makemkv.com on a Mac.
+    "mac": {"handbrake": "brew install handbrake", "mkvtoolnix": "brew install mkvtoolnix", "ffmpeg": "brew install ffmpeg"},
+    "windows": {"makemkv": "winget install -e --id GuinpinSoft.MakeMKV", "handbrake": "winget install -e --id HandBrake.HandBrake.CLI",
+                "mkvtoolnix": "winget install -e --id MoritzBunkus.MKVToolNix", "ffmpeg": "winget install -e --id Gyan.FFmpeg"},
 }
 FAMILY = {"arch": "arch", "endeavouros": "arch", "manjaro": "arch", "cachyos": "arch", "debian": "debian", "ubuntu": "debian",
           "linuxmint": "debian", "pop": "debian", "fedora": "fedora", "rhel": "fedora"}
 
 
 def distro_family(path="/etc/os-release"):
+    if sys.platform == "darwin":
+        return "mac"
+    if sys.platform == "win32":
+        return "windows"
     ids = []
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -66,7 +75,7 @@ def checks(app):
          "detail": "Set" if cfg.get("jellyfin_url") and cfg.get("jellyfin_api_key") else "Not set",
          "unlocks": "Shows which discs Jellyfin already has.", "fix": {"command": "", "hint": "Add the address and an API key in Settings."}, "goto": "settings"},
         {"id": "makemkv", "name": "MakeMKV", "need": "optional", "ok": bool(rip["makemkv"]), "detail": rip["makemkv"] or "Not found",
-         "unlocks": "Copies the movie off the disc. Needed for the Process disc button.", "fix": how("makemkv", "Install MakeMKV from makemkv.com, or set its path in Settings."), "goto": "settings"},
+         "unlocks": "Copies the movie off the disc. Needed for the Process disc button.", "fix": how("makemkv", "Download and install MakeMKV from makemkv.com. Shelf2Server finds it in its usual install folder."), "goto": "settings"},
         {"id": "handbrake", "name": "HandBrake", "need": "optional", "ok": bool(rip["handbrake"]), "detail": rip["handbrake"] or "Not found",
          "unlocks": "Shrinks the ripped movie into a smaller file.", "fix": how("handbrake", "Install HandBrakeCLI, or set its path in Settings."), "goto": "settings"},
         {"id": "mkvtoolnix", "name": "MKVToolNix", "need": "optional", "ok": bool(sub["mkvmerge"] and sub["mkvextract"]),
@@ -76,7 +85,7 @@ def checks(app):
          "unlocks": "Adds an even-volume audio track.", "fix": how("ffmpeg", "Install FFmpeg (ffmpeg and ffprobe)."), "goto": "settings"},
         {"id": "ocr", "name": "Subtitle text recognition", "need": "optional", "ok": bool(sub["vobsub2srt"]),
          "detail": sub["vobsub2srt"] or "Not found", "unlocks": "Turns DVD picture subtitles into text. Only needed for discs whose subtitles are pictures.",
-         "fix": how("vobsub2srt", "Search your package manager for vobsub2srt (on Arch it is in the AUR)."), "goto": "settings"},
+         "fix": how("vobsub2srt", "Usually not available on this system. Subtitles stored as text still work without it." if fam in ("mac", "windows") else "Search your package manager for vobsub2srt (on Arch it is in the AUR)."), "goto": "settings"},
         {"id": "prices", "name": "Price lookup", "need": "optional", "ok": app.prices.configured(), "detail": "Set" if app.prices.configured() else "Not set",
          "unlocks": "Shows what each movie sells for and totals your collection.",
          "fix": {"command": "", "hint": "Add a CompSniper key or eBay keys in Settings, Prices."}, "goto": "settings"},

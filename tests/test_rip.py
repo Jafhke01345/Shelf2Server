@@ -71,6 +71,8 @@ open(out, "wb").write(b"E" * 500)
 
 
 def write_exec(path, text):
+    if sys.platform == "win32":      # these stand-in programs are #! scripts; Windows cannot run them directly
+        raise unittest.SkipTest("needs POSIX stand-in programs")
     Path(path).write_text(text % {"py": sys.executable})
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
 

@@ -255,7 +255,7 @@ function subsCard() {
     box.replaceChildren(...[
       h('p', { class: 'muted small' }, 'Pulls the English subtitle track out of each finished MKV with mkvmerge and mkvextract and saves it as Movie Name.en.srt next to the video, so Jellyfin finds it on its next scan. DVD picture subtitles are read with vobsub2srt. An .en.srt you made yourself is never replaced and counts as done.'),
       h('div', { class: 'row' }, chip(t.mkvtoolnix, 'MKVToolNix found', 'MKVToolNix not found'), chip(t.vobsub2srt, 'vobsub2srt found (DVD pictures)', 'vobsub2srt not found'), chip(t.ccextractor, 'ccextractor found (closed captions)', 'ccextractor not found')),
-      !t.mkvtoolnix ? h('p', { class: 'msg bad small' }, 'Install MKVToolNix (on EndeavourOS: sudo pacman -S mkvtoolnix-cli) or set its path in Settings.') : null,
+      !t.mkvtoolnix ? h('p', { class: 'msg bad small' }, 'Install MKVToolNix or set its path in Settings. The setup guide shows how.') : null,
       h('label', { class: 'row' }, auto, ' Extract subtitles automatically after each rip or conversion'),
       h('div', { class: 'row' }, running ? h('button', { class: 'danger', onclick: guard(async () => { await api('/api/subs/cancel', { method: 'POST' }); draw(); }) }, 'Cancel') :
         h('button', { class: 'primary', disabled: !t.mkvtoolnix || !n, onclick: guard(async () => { await api('/api/subs/start', { method: 'POST', body: {} }); draw(); }) }, n ? 'Extract subtitles for ' + n + (n === 1 ? ' movie' : ' movies') : 'No movies are waiting for subtitles'),
@@ -849,7 +849,7 @@ async function viewSettings() {
   showTools(S.rip);
   api('/api/rip').then(r => { showTools(r.tools); if (r.tools.handbrake) api('/api/rip/presets').then(p => fillPresetSelect(ripPreset, p, c.rip_preset)); }).catch(() => {});
   const ripCard = h('div', { class: 'card' }, h('h2', {}, 'Disc ripping (MakeMKV and HandBrake)'),
-    h('p', { class: 'muted small' }, 'Optional. The Rip tab appears once MakeMKV is found. Neither program is bundled; install them yourself. On EndeavourOS: MakeMKV from the AUR (makemkv), HandBrake with sudo pacman -S handbrake-cli, and add yourself to the optical group (sudo usermod -aG optical $USER, then log out and in) so the drive is readable.'),
+    h('p', { class: 'muted small' }, 'Optional. The Rip tab appears once MakeMKV is found. Neither program is bundled; install them yourself (the setup guide shows how). On Linux, also add yourself to the optical group (sudo usermod -aG optical $USER, then log out and in) so the drive is readable.'),
     toolMsg, h('label', {}, 'makemkvcon path'), mkPath, h('label', {}, 'HandBrakeCLI path'), hbPath,
     h('label', {}, 'Default drive number (0 is the first drive)'), ripDrive, h('label', {}, 'Staging folder'), ripStage, h('label', {}, 'Folder for kept original MKVs'), ripKeep,
     h('label', { class: 'row' }, ripRemux, ' Direct MKV remux by default (skip HandBrake)'), h('label', {}, 'Default HandBrake preset'), ripPreset,
@@ -886,7 +886,7 @@ async function viewSettings() {
   const ffPath = h('input', { value: c.ffmpeg_path || '', placeholder: 'Leave blank to find ffmpeg automatically' });
   const normOn = h('input', { type: 'checkbox' }); normOn.checked = c.audio_norm_enabled !== false;
   const audioCard = h('div', { class: 'card' }, h('h2', {}, 'Audio normalization (FFmpeg)'),
-    h('p', { class: 'muted small' }, 'Optional. Adds a second audio track to a finished movie so loud scenes and quiet dialogue are evened out (dynaudnorm), then the whole track is set to the same loudness as every other movie, -16 LUFS (loudnorm). It is AAC stereo, which iPhones, iPads, Apple TV and smart TVs play directly without Jellyfin transcoding. Your video, original audio, subtitles and chapters are not changed and the new track is not the default: pick it in the player. It only runs when you press Normalize audio. Needs FFmpeg (ffmpeg and ffprobe, package ffmpeg); on EndeavourOS: sudo pacman -S ffmpeg.'),
+    h('p', { class: 'muted small' }, 'Optional. Adds a second audio track to a finished movie so loud scenes and quiet dialogue are evened out (dynaudnorm), then the whole track is set to the same loudness as every other movie, -16 LUFS (loudnorm). It is AAC stereo, which iPhones, iPads, Apple TV and smart TVs play directly without Jellyfin transcoding. Your video, original audio, subtitles and chapters are not changed and the new track is not the default: pick it in the player. It only runs when you press Normalize audio. Needs FFmpeg (ffmpeg and ffprobe). The setup guide shows the install command for your system.'),
     h('div', { class: 'row' }, h('span', { class: 'chip ' + (S.rip.ffmpeg ? 'ok' : 'review') }, S.rip.ffmpeg ? 'FFmpeg found' : 'FFmpeg not found')),
     h('label', { class: 'row' }, normOn, ' Show the Normalize audio buttons'),
     h('label', {}, 'ffmpeg path'), ffPath,

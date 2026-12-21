@@ -17,3 +17,16 @@ jobs:
         with:
           node-version: 20
       - run: node --check shelf2server/static/app.js && node --check shelf2server/static/sw.js
+  other-systems:
+    name: tests on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s tests -t . -v

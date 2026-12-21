@@ -7,12 +7,14 @@ encode it with a HandBrake preset -> write the .nfo/poster and move the video in
 Jellyfin movies folder, under the folder name the catalog already uses.
 """
 import csv
+import glob
 import logging
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -51,13 +53,49 @@ class _Cancelled(Exception):
 
 
 # ---------------------------------------------------------------- pure helpers
-def find_tool(configured, *names):
-    """Path of an executable: the configured one if given, else the first name on PATH."""
+def known_dirs(platform=None, environ=None):
+    """Where the programs usually install themselves on Mac and Windows, where they are often not on the PATH.
+    Used only after the PATH search comes up empty."""
+    platform = platform or sys.platform
+    env = os.environ if environ is None else environ
+    out = []
+    if platform == "win32":
+        roots = [env.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432")] + ["C:\\Program Files", "C:\\Program Files (x86)"]
+        for root in dict.fromkeys(r for r in roots if r):
+            out += [os.path.join(root, d) for d in ("MakeMKV", "HandBrake", "HandBrake CLI", "MKVToolNix", "ffmpeg\\bin", "CCExtractor")]
+    elif platform == "darwin":
+        out += ["/opt/homebrew/bin", "/usr/local/bin", "/Applications/MakeMKV.app/Contents/MacOS"]
+        out += sorted(glob.glob("/Applications/MKVToolNix*.app/Contents/MacOS"))
+    else:
+        out += ["/usr/local/bin", "/opt/makemkv/bin", "/snap/bin"]
+    return out
+
+
+def _in_dirs(name, dirs, platform=None):
+    exts = [""]
+    if (platform or sys.platform) == "win32" and not name.lower().endswith(".exe"):
+        exts = [".exe", ""]
+    for d in dirs:
+        for e in exts:
+            p = os.path.join(d, name + e)
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    return None
+
+
+def find_tool(configured, *names, first_dirs=()):
+    """Path of an executable: the configured one if given, else the first name on PATH (or in first_dirs),
+    else the first name in the folders programs normally install to on this system."""
     if configured:
         path = os.path.expanduser(configured)
         return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
     for name in names:
-        found = shutil.which(name)
+        found = _in_dirs(name, first_dirs) if first_dirs else None
+        found = found or shutil.which(name)
+        if found:
+            return found
+    for name in names:
+        found = _in_dirs(name, known_dirs())
         if found:
             return found
     return None
@@ -235,7 +273,7 @@ class RipService:
     # -- tools -----------------------------------------------------------------
     def tools(self):
         cfg = self.app.config
-        return {"makemkv": find_tool(cfg.get("makemkvcon_path"), "makemkvcon"),
+        return {"makemkv": find_tool(cfg.get("makemkvcon_path"), "makemkvcon", "makemkvcon64"),
                 "handbrake": find_tool(cfg.get("handbrake_path"), "HandBrakeCLI")}
 
     def tools_public(self):

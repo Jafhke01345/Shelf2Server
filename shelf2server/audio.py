@@ -85,10 +85,7 @@ class AudioService:
 
     def tools(self):
         ff = find_tool(self.app.config.get("ffmpeg_path"), "ffmpeg")
-        probe = None
-        if ff:
-            sib = os.path.join(os.path.dirname(ff), "ffprobe")
-            probe = sib if os.path.isfile(sib) and os.access(sib, os.X_OK) else find_tool("", "ffprobe")
+        probe = find_tool("", "ffprobe", first_dirs=[os.path.dirname(ff)]) if ff else None     # ffprobe sits beside ffmpeg
         return {"ffmpeg": ff, "ffprobe": probe}
 
     def available(self):
