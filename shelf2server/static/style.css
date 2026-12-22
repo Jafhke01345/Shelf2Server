@@ -201,3 +201,13 @@ button.glow{border-color:var(--ac);color:var(--primary-tx);box-shadow:var(--glow
 /* folder cleanup */
 .tidylist{max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:10px;padding:6px 10px;margin:10px 0}
 .tidylist details{padding:4px 0}
+
+/* accounts, admin, camera */
+.btn{display:inline-block;text-align:center;padding:9px 14px;border:1px solid var(--line);border-radius:8px;color:var(--tx);text-decoration:none;font-weight:600}
+.btn:hover{background:var(--panel2)}
+.tab{color:var(--mut);text-decoration:none;padding:6px 12px;border-radius:8px;font-weight:600;margin-bottom:10px}
+.tab.on{background:var(--nav-on-bg);color:var(--nav-on-tx)}
+.cam{margin-top:10px}
+.camvideo{width:100%;max-width:480px;border-radius:var(--r);border:1px solid var(--line);background:#000}
+#who{align-self:center}
+h3{font-size:15px;margin:16px 0 6px}

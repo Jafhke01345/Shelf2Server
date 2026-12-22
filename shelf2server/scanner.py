@@ -95,6 +95,9 @@ class ScanService:
         try:
             disc = self.app.db.add_disc(data)
             self.app.prices.queue(disc["id"])
+            autorip = getattr(self.app, "autorip", None)
+            if autorip:
+                autorip.on_saved(disc)
             return disc
         except DuplicateError:
             return self.app.db.find_disc_by_upc(upc)
@@ -156,6 +159,9 @@ class ScanService:
             msg = "Not sure which title this is. Pick the right one."
         else:
             msg = "No TMDB match for \u201c%s\u201d. Search again or type the title." % (sr.title or raw)
+        notifier = getattr(self.app, "notifier", None)
+        if notifier:
+            notifier.send("review", "Disc needs review", "%s (UPC %s): %s" % (sr.title or raw or "A disc", scan["upc"], msg))
         return db.update_scan(scan_id, status="review", candidates=cands, message=msg)
 
 

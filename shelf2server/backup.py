@@ -13,14 +13,19 @@ class BackupError(Exception):
 
 
 class BackupManager:
-    def __init__(self, db, directory, keep_getter, every_getter):
+    def __init__(self, db, directory, keep_getter, every_getter, after_create=None, daily=None):
         self.db = db
         self.dir = directory
         self.keep_getter = keep_getter
         self.every_getter = every_getter
+        self.after_create = after_create      # called with the new file's path (off-site copy)
+        self.daily = daily                    # extra daily housekeeping (retention)
         self._changes = 0
         self._lock = threading.Lock()
+        self._create_lock = threading.Lock()
         self._stop = threading.Event()
+        self._due = threading.Event()
+        self._running = False
         os.makedirs(self.dir, exist_ok=True)
 
     def create(self, reason=""):
@@ -32,10 +37,25 @@ class BackupManager:
             n += 1
         path = os.path.join(self.dir, name)
         tmp = path + ".part"
-        self.db.backup_to(tmp)
-        os.replace(tmp, path)
-        self._rotate(keep_name=name)
+        with self._create_lock:
+            self.db.backup_to(tmp)
+            problem = verify_file(tmp)
+            if problem:
+                os.unlink(tmp)
+                raise BackupError("The new backup failed its integrity check (%s)" % problem)
+            os.replace(tmp, path)
+            self._rotate(keep_name=name)
+        if self.after_create:
+            try:
+                self.after_create(path)
+            except Exception:   # an off-site problem must never lose the local backup
+                pass
         return self._info(name)
+
+    def verify(self, name):
+        """Re-check a stored backup: SQLite integrity check plus the library table."""
+        problem = verify_file(self.path_for(name))
+        return {"name": name, "ok": not problem, "problem": problem or ""}
 
     def _info(self, name):
         st = os.stat(os.path.join(self.dir, name))
@@ -90,7 +110,10 @@ class BackupManager:
             if due:
                 self._changes = 0
         if due:
-            self.create("auto")
+            if self._running:
+                self._due.set()   # made by the backup thread, so the request that caused it never waits
+            else:
+                self.create("auto")
 
     def maybe_daily(self):
         items = self.list()
@@ -98,18 +121,52 @@ class BackupManager:
             if self.db.stats()["total"]:
                 self.create("auto")
 
+    def run_daily(self):
+        self.maybe_daily()
+        if self.daily:
+            self.daily()
+
     def start(self):
         def loop():
-            while not self._stop.wait(3600):
+            last_daily = time.time()
+            while not self._stop.is_set():
+                self._due.wait(60)
+                if self._stop.is_set():
+                    return
                 try:
-                    self.maybe_daily()
+                    if self._due.is_set():
+                        self._due.clear()
+                        self.create("auto")
+                    if time.time() - last_daily > 3600:
+                        last_daily = time.time()
+                        self.run_daily()
                 except Exception:
                     pass
         try:
-            self.maybe_daily()
+            self.run_daily()
         except Exception:
             pass
+        self._running = True
         threading.Thread(target=loop, name="backup", daemon=True).start()
 
     def stop(self):
         self._stop.set()
+        self._due.set()
+
+
+def verify_file(path):
+    """'' when the file is a healthy library database, else what is wrong with it."""
+    import sqlite3
+    from pathlib import Path
+    try:
+        conn = sqlite3.connect(Path(os.path.abspath(path)).as_uri() + "?mode=ro", uri=True)
+        try:
+            res = conn.execute("PRAGMA integrity_check").fetchone()[0]
+            if res != "ok":
+                return res
+            conn.execute("SELECT COUNT(*) FROM discs").fetchone()
+        finally:
+            conn.close()
+    except Exception as exc:
+        return str(exc)
+    return ""

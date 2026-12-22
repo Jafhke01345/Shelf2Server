@@ -1,0 +1,18 @@
+Shelf2Server {{ .Chart.AppVersion }} is deployed as {{ include "shelf2server.fullname" . }}.
+
+{{- if .Values.ingress.enabled }}
+Open: {{ range .Values.ingress.hosts }}http{{ if $.Values.ingress.tls }}s{{ end }}://{{ .host }}/ {{ end }}
+{{- else }}
+Open locally:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "shelf2server.fullname" . }} {{ .Values.service.port }}:{{ .Values.service.port }}
+  then browse to http://localhost:{{ .Values.service.port }}/
+{{- end }}
+
+{{- if .Values.auth.disabled }}
+WARNING: auth.disabled=true — anyone who can reach the service can use it.
+{{- else }}
+The password comes from UPC_PASSWORD in Secret "{{ .Values.existingSecret }}".
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+WARNING: persistence.enabled=false — the library database is lost when the pod restarts.
+{{- end }}

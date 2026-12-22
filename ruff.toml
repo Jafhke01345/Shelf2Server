@@ -1,0 +1,44 @@
+# Ruff configuration for Shelf2Server (kept out of pyproject.toml on purpose).
+# Pragmatic baseline: the current code passes with zero findings. Every ignore
+# below is either a deliberate style choice or a reviewed false positive; the
+# per-file ignores are a ratchet — remove an entry once the file is cleaned up.
+target-version = "py39"
+line-length = 140
+extend-exclude = [
+    "legacy",          # frozen pre-1.0 single-file prototype, not shipped in the package
+]
+
+[lint]
+select = [
+    "E",   # pycodestyle errors
+    "F",   # pyflakes
+    "W",   # pycodestyle warnings
+    "B",   # flake8-bugbear
+    "S",   # flake8-bandit (security)
+]
+ignore = [
+    "E501",  # ~60 pre-existing long lines (mostly user-facing message strings); line-length kept for the formatter
+    "E702",  # house style: short `a; b` statements on one line
+    "E731",  # house style: small lambdas assigned to names
+    "B904",  # `raise HttpError(...)` inside except is intentional: user-facing errors, not chained tracebacks
+    "S603",  # subprocess with list args and no shell — calling makemkvcon/HandBrakeCLI/ffmpeg is the app's job
+    "S607",  # tools are resolved from PATH / known install dirs by design (see rip.known_dirs)
+]
+
+[lint.per-file-ignores]
+# Identifiers interpolated into SQL come from code allow-lists (DISC_FIELDS, SORTS, update_scan's
+# `allowed` set) or are "?" placeholder lists; all values are bound parameters.
+"shelf2server/db.py" = ["S608", "S110"]
+# Same pattern (allow-listed column names, "?" placeholders); TOKEN_PREFIX is a public token prefix, not a secret.
+"shelf2server/auth.py" = ["S608", "S105"]
+# urlopen() is only given http(s) URLs built from fixed API endpoints or the configured Jellyfin URL.
+"shelf2server/sources.py" = ["S310"]
+# Best-effort cleanup paths deliberately swallow errors.
+"shelf2server/backup.py" = ["S110"]
+# EBAY_TOKEN is a config-key/env-var *name*, not a secret (false positive); one unused import and local.
+"shelf2server/prices.py" = ["S105", "F401", "F841"]
+# Pre-existing unused import / unused locals — TODO: clean up and drop these entries.
+"shelf2server/audio.py" = ["F401"]
+"shelf2server/tidy.py" = ["F401", "F841", "B007"]
+# Tests: local HTTP calls, XML parsing of our own NFO output, chmod on temp fixtures, terse names.
+"tests/**" = ["S101", "S103", "S105", "S108", "S310", "S314", "E741", "F401", "F841", "B007", "B011"]

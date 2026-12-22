@@ -4,10 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "shelf2server"
-version = "1.9.0"
+version = "2.0.0"
 description = "Scan DVD barcodes and get Jellyfin-ready metadata, folders and NFO files."
 readme = "README.md"
 requires-python = ">=3.9"
+license = { text = "MIT" }
 dependencies = []
 
 [project.scripts]

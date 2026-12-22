@@ -3,6 +3,7 @@
 Rules: only the folder the movie already lives in is touched; video files are never opened for writing;
 existing .nfo files and poster/folder/cover images are left exactly as they are."""
 import logging
+import os
 import threading
 import time
 from pathlib import Path
@@ -35,7 +36,12 @@ def movie_folder(path, movies_dir):
     first = p if p.is_dir() else p.parent
     candidates = [first]
     if root:
-        candidates.append(root / first.name)
+        # Only write inside the Movies folder from Settings, whatever path Jellyfin reports.
+        try:
+            inside = os.path.commonpath([str(root), str(first.resolve())]) == str(root)
+        except (ValueError, OSError):
+            inside = False
+        candidates = ([first] if inside else []) + [root / first.name]
     seen_any = False
     for d in candidates:
         try:

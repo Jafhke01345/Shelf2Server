@@ -223,7 +223,7 @@ class AudioService:
             if not ids:
                 raise AudioError("No converted movies are waiting for audio normalization")
             self.job = {"status": "running", "total": len(ids), "index": 0, "current": "", "added": 0, "none": 0, "failed": 0,
-                        "problems": [], "started_at": time.time(), "finished_at": None}
+                        "problems": [], "started_at": time.time(), "finished_at": None, "started_by": self.app.current_username()}
             self._cancel = False
             self._thread = threading.Thread(target=self._run, args=(ids,), name="audio", daemon=True)
             self._thread.start()
@@ -257,6 +257,9 @@ class AudioService:
                     self.job["status"] = "done"
                 self.job["finished_at"] = time.time()
                 self.job["current"] = ""
+                done = dict(self.job)
+            done["message"] = "%d added, %d without, %d failed" % (done["added"], done["none"], done["failed"])
+            self.app.record_job("audio", done)
 
     def wait(self, timeout=60):
         t = self._thread

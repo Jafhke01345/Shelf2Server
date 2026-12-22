@@ -1,6 +1,8 @@
 services:
   shelf2server:
     build: .
+    # Or use a released, signed image instead of building locally:
+    # image: ghcr.io/jafhke01345/shelf2server:latest
     restart: unless-stopped
     ports:
       - "8000:8000"
@@ -12,10 +14,37 @@ services:
       # JELLYFIN_API_KEY: ""
       MOVIES_DIR: /movies
       TV_DIR: /tv
+      # Enterprise options (all optional):
+      # UPC_LOCK_PATHS: "1"                    # program paths and folders only from env, never from the web UI
+      # UPC_ALLOWED_HOSTS: "media.example.com" # Host names the app answers to (DNS-rebinding protection)
+      # UPC_TRUSTED_PROXIES: "172.16.0.0/12"   # reverse proxy addresses whose X-Forwarded-For/-Proto are trusted
+      # UPC_LOG_FORMAT: json                   # one JSON object per log line
+      # OIDC_ISSUER: "https://auth.example.com/application/o/shelf2server/"
+      # OIDC_CLIENT_ID: ""
+      # OIDC_CLIENT_SECRET: ""
+      # OIDC_ROLE_MAP: "media-admins=admin, family=scanner"
+      # BACKUP_S3_ENDPOINT: "https://s3.us-west-004.backblazeb2.com"
+      # BACKUP_S3_BUCKET: ""
+      # BACKUP_S3_ACCESS_KEY: ""
+      # BACKUP_S3_SECRET_KEY: ""
+      # NOTIFY_URL: "https://ntfy.sh/my-shelf"
     volumes:
       - upc-data:/data
       # Point these at the folders Jellyfin reads (the container runs as uid 1000, so it must be able to write there)
       - /path/to/media/Movies:/movies
       - /path/to/media/TV:/tv
+    # Hardening: immutable root filesystem; only /data, /tmp and the media folders are writable.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # Optional: pass an optical drive through for ripping (needs an image built with
+    # --build-arg WITH_TOOLS=1 or your own rip tools). The device must be readable by uid 1000,
+    # e.g. add the host's cdrom group id:  group_add: ["<gid of cdrom on the host>"]
+    # devices:
+    #   - /dev/sr0:/dev/sr0
 volumes:
   upc-data:

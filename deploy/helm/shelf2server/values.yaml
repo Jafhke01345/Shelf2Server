@@ -1,0 +1,174 @@
+# Default values for shelf2server.
+# Shelf2Server keeps its state in SQLite under /data, so it runs as a single replica
+# with a Recreate strategy (never two pods writing the same database).
+
+image:
+  repository: ghcr.io/jafhke01345/shelf2server
+  # Defaults to the chart appVersion.
+  tag: ""
+  # Optional: pin by digest (takes precedence over tag), e.g. sha256:abc...
+  digest: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+  automountServiceAccountToken: false
+
+# --- Secrets ---------------------------------------------------------------------------
+# Name of an existing Secret whose keys are exposed as environment variables (envFrom).
+# Recognised keys: UPC_PASSWORD (required unless auth.disabled), TMDB_API_KEY, UPCITEMDB_KEY,
+# JELLYFIN_API_KEY, COMPSNIPER_KEY, EBAY_APP_ID, EBAY_CERT_ID, OIDC_CLIENT_SECRET,
+# BACKUP_S3_ACCESS_KEY, BACKUP_S3_SECRET_KEY, NOTIFY_URL.
+#   kubectl create secret generic shelf2server-secrets \
+#     --from-literal=UPC_PASSWORD='change-me-please' --from-literal=TMDB_API_KEY='...'
+existingSecret: ""
+
+auth:
+  # Run without a password (passes --no-auth). Only for trusted networks.
+  disabled: false
+
+# Plain (non-secret) environment, e.g. JELLYFIN_URL.
+env:
+  UPC_LOCK_PATHS: "1"          # program paths and folders come from env only, never from the web UI
+  UPC_LOG_FORMAT: json
+#  UPC_TRUSTED_PROXIES: 10.0.0.0/8      # your ingress controller's pod network
+#  UPC_ALLOWED_HOSTS: shelf2server.example.com
+#  JELLYFIN_URL: http://jellyfin.media.svc:8096
+#  OIDC_ISSUER: https://auth.example.com/realms/home
+#  OIDC_CLIENT_ID: shelf2server
+#  OIDC_ROLE_MAP: "media-admins=admin, family=scanner"
+
+# Extra raw EnvVar entries (valueFrom etc.).
+extraEnv: []
+
+# --- Storage ---------------------------------------------------------------------------
+persistence:
+  # /data: SQLite library, config, posters, backups, logs and the rip staging folder.
+  enabled: true
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 5Gi
+  annotations: {}
+
+# Media folders Jellyfin reads. The pod runs as uid/gid 1000 and must be able to write there.
+# For each folder choose ONE of: existingClaim, hostPath. If neither is set the folder is not mounted
+# (and MOVIES_DIR/TV_DIR are not set, so it can be configured in the Settings page instead).
+media:
+  movies:
+    mountPath: /movies
+    existingClaim: ""
+    subPath: ""
+    hostPath: ""
+    hostPathType: Directory
+  tv:
+    mountPath: /tv
+    existingClaim: ""
+    subPath: ""
+    hostPath: ""
+    hostPathType: Directory
+
+# /tmp scratch volume (the root filesystem is read-only).
+tmp:
+  medium: ""        # set to "Memory" for tmpfs
+  sizeLimit: 256Mi
+
+# Extra volumes / mounts, e.g. an optical drive:
+#  extraVolumes:
+#    - name: dvd
+#      hostPath: {path: /dev/sr0, type: BlockDevice}
+#  extraVolumeMounts:
+#    - name: dvd
+#      mountPath: /dev/sr0
+# (also add the node's cdrom gid to podSecurityContext.supplementalGroups and pin the pod to that node)
+extraVolumes: []
+extraVolumeMounts: []
+
+# --- Pod -------------------------------------------------------------------------------
+containerPort: 8000
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  readOnlyRootFilesystem: true
+  allowPrivilegeEscalation: false
+  privileged: false
+  runAsNonRoot: true
+  capabilities:
+    drop: [ALL]
+
+probes:
+  liveness:
+    path: /api/health
+    initialDelaySeconds: 10
+    periodSeconds: 30
+    timeoutSeconds: 5
+    failureThreshold: 3
+  readiness:
+    path: /api/ready
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
+  startup:
+    path: /api/health
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 30
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    memory: 512Mi
+
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+# --- Networking ------------------------------------------------------------------------
+service:
+  type: ClusterIP
+  port: 8000
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  #  cert-manager.io/cluster-issuer: letsencrypt
+  hosts:
+    - host: shelf2server.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: shelf2server-tls
+  #    hosts: [shelf2server.example.com]
+
+# --- Monitoring (requires the prometheus-operator CRDs) --------------------------------
+# /metrics needs an admin session or API token unless the pod runs with UPC_METRICS_PUBLIC=1
+# (set it under env: when only Prometheus can reach the Service, e.g. with a NetworkPolicy).
+serviceMonitor:
+  enabled: false
+  path: /metrics
+  interval: 60s
+  scrapeTimeout: 10s
+  labels: {}

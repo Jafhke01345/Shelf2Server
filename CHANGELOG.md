@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.0.0
+
+Hands-free shelf-to-Jellyfin, and the security and operations features needed to run it for a household or a team.
+
+**Easier**
+- Hands-free ripping (Settings, or the Scan page): scan the box, put the disc in, and it rips for the movie you just scanned, then opens the tray. Works in either order: a disc that goes in first waits for its barcode. A queue sets the order for a stack of discs. Linux detects discs with an ioctl (no spin-up); other systems ask MakeMKV.
+- Main-title detection uses the TMDB runtime, so "play all" titles and copy-protection decoy playlists are no longer picked. Uncertain picks are flagged on the Rip screen, or stop and ask (Settings: "Stop and ask").
+- Jellyfin scans its library automatically after a movie or export lands (debounced to one scan per batch). Also `POST /api/jellyfin/refresh`.
+- Notifications to ntfy, Discord, Slack, Gotify or any JSON webhook: rip done ("insert the next disc"), rip failed, needs review, disc inserted, off-site backup failed.
+- Camera scanning: scan barcodes with a phone or laptop camera (browsers with BarcodeDetector, over HTTPS or localhost).
+- Live updates over server-sent events; polling slows down when the stream is connected.
+
+**Accounts and security** (fixes the two critical review findings)
+- Multiple users with roles: viewer, scanner, operator, admin. Every route is checked on the server.
+- Server-side sessions: logout really ends the session, "sign out everywhere", per-device list, optional idle timeout. Restarts no longer sign everyone out (the old signed-cookie scheme was bound to a fresh `UPC_PASSWORD` hash on every start).
+- Two-step sign-in (TOTP) for local accounts; admins can reset it.
+- Single sign-on with OpenID Connect (authorization code + PKCE): Authentik, Keycloak, Authelia, Entra ID, Google, Okta, Pocket ID. Groups map to roles.
+- API tokens (`Authorization: Bearer s2s_...`) with a role no higher than their owner's, optional expiry, revocable.
+- Program paths and folders can no longer be pointed at arbitrary binaries or system folders: they are validated (a program path must be named like the program), admin-only, need a password confirmation after 15 minutes, and `UPC_LOCK_PATHS=1` makes them environment-only.
+- DNS-rebinding protection when listening on the network (`UPC_ALLOWED_HOSTS`); with no accounts, only IP addresses and this machine's own names are answered.
+- The first password set over the network needs a setup code printed in the server console.
+- Login throttling is per user and address (so one person's typos do not lock out a whole office behind a proxy), with a bounded memory footprint; unknown usernames take as long as wrong passwords.
+- `UPC_TRUSTED_PROXIES`: real client addresses and HTTPS detection behind a reverse proxy; `Secure` cookies and HSTS over HTTPS.
+- Jellyfin import only writes inside the Movies folder from Settings, whatever path Jellyfin reports.
+- Append-only audit log of every change (who, from where, what, result), searchable and exportable to CSV.
+
+**Operations**
+- Job history kept in the database (survives restarts) with who started each job.
+- Prometheus `/metrics` (requests, latency histogram, library counts, queue sizes, job state, login failures), `/api/ready` readiness check, `X-Request-ID` on every response, JSON logs (`UPC_LOG_FORMAT=json`).
+- Off-site backup copies to any S3-compatible store (AWS SigV4, standard library only); every backup gets an SQLite integrity check, and "Verify" re-checks a stored one. Restoring a backup never rolls back accounts, sessions, tokens or the audit log.
+- Retention settings for the audit log, scan feed and job history.
+- Bounded web server: thread cap with fast 503s, socket timeouts, capped event streams.
+- Automatic backups run on the backup thread, never inside a request. Bad numbers in requests are 400s, not 500s. Concurrent poster downloads no longer share a temp file. A late Cancel can no longer stop the next rip.
+- Docker image hardened (read-only root, non-root, no capabilities), multi-arch signed release images with SBOM and provenance, Helm chart, CodeQL, ruff, bandit, pip-audit, coverage, Dependabot.
+- MIT license.
+- CLI: `create-user`, `list-users`, `reset-mfa`, `set-password --user`.
+- Database migration 7 (adds users, sessions, api_tokens, audit, jobs). 299 tests.
+
 ## 1.9.0
 
 - Folder cleanup (Library, Advanced mode: **Tidy folders**). Gives every movie in your Movies folder its own folder named `Title (Year) [tmdbid-N]` and moves its subtitles and same-named files (poster, artwork) in with it. Video file names are kept. Nothing is overwritten.

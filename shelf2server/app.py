@@ -2,11 +2,17 @@
 import logging
 import os
 import re
+import threading
 import time
+import uuid
 
 from . import __version__
-from .auth import Auth, hash_password
+from .auth import Auth
 from .backup import BackupManager
+from .metrics import Metrics
+from .notify import Notifier
+from .offsite import Offsite
+from .oidc import Oidc
 from .config import Config
 from .db import Database
 from .jellyfin import JellyfinClient, export_disc, root_for
@@ -14,6 +20,7 @@ from .jfimport import JellyfinImport
 from .rip import RipService
 from .scanner import ScanService
 from .audio import AudioService
+from .autorip import AutoRip
 from .subs import SubsService
 from .tidy import TidyService
 from .prices import PriceService
@@ -31,14 +38,30 @@ class App:
         self.fetch = fetch or default_fetch
         self.sleep = sleep
         self.config = Config(os.path.join(self.data_dir, "config.json"))
-        pw = os.environ.get("UPC_PASSWORD")
-        self._env_password_hash = hash_password(pw) if pw else ""
-        self.auth = Auth(self.data_dir, self.password_hash)
+        self.ctx = threading.local()          # the signed-in user of the request being handled (for job history)
+        self.metrics = Metrics()
+        self.notifier = Notifier(self)
+        self.offsite = Offsite(self)
+        self.oidc = Oidc(self)
+        self.setup_token = ""                 # set by the server when it listens on the network without any account
+        self.network_bound = False            # set by make_server
+        self.stopping = threading.Event()
         self.backups = None
         self.db = Database(os.path.join(self.data_dir, "library.db"), on_change=self._on_change)
+        legacy = self.config.get("password_hash")
+        self.auth = Auth(self.db, os.environ.get("UPC_PASSWORD") or None, legacy)
+        if legacy:
+            self.config.update({"password_hash": ""})   # now the 'admin' account
+        old_key = os.path.join(self.data_dir, "secret.key")
+        if os.path.exists(old_key):
+            try:
+                os.unlink(old_key)                      # signed cookies are gone; sessions are stored server-side
+            except OSError:
+                pass
         self.backups = BackupManager(self.db, os.path.join(self.data_dir, "backups"),
                                     lambda: self.config.get("backup_keep"),
-                                    lambda: self.config.get("backup_every_changes"))
+                                    lambda: self.config.get("backup_every_changes"),
+                                    after_create=self.offsite.upload_async, daily=self.housekeeping)
         self.limiter = RateLimiter(self.config.get("upc_min_interval"))
         self.scanner = ScanService(self)
         self.rip = RipService(self)
@@ -47,6 +70,9 @@ class App:
         self.audio = AudioService(self)
         self.tidy = TidyService(self)
         self.prices = PriceService(self)
+        self.autorip = AutoRip(self)
+        self._refresh_timer = None
+        self._refresh_lock = threading.Lock()
         if self.config.get("ui_mode") not in ("simple", "advanced"):
             # New installs start simple; an existing library keeps the full interface it already has.
             has = bool(self.db.stats().get("total"))
@@ -54,16 +80,91 @@ class App:
         if start_workers:
             self.scanner.start()
             self.backups.start()
+            self.autorip.start()
 
-    def password_hash(self):
-        return self._env_password_hash or self.config.get("password_hash")
+    def current_username(self):
+        u = getattr(self.ctx, "user", None)
+        return (u or {}).get("username", "") if u else "system"
+
+    def housekeeping(self):
+        """Daily: apply the retention settings."""
+        c = self.config
+        return self.db.prune(c.get("scan_keep_days"), c.get("audit_keep_days"), c.get("job_keep_days"))
+
+    def record_job(self, kind, job, started_by=""):
+        """Keep a finished job in the history table (survives restarts) and send the matching notification."""
+        if self.stopping.is_set():
+            return
+        try:
+            self.db.add_job(kind, job.get("status", ""), job.get("disc_id"), job.get("disc_title") or job.get("title") or "",
+                            started_by or job.get("started_by", ""), job.get("started_at"), job.get("finished_at"),
+                            job.get("error") or job.get("message") or "", {k: job.get(k) for k in ("mode", "preset", "output", "subs") if job.get(k)})
+        except Exception:
+            log.exception("could not record job history")
+        title = job.get("disc_title") or job.get("title") or "A disc"
+        if kind == "rip" and job.get("status") == "done":
+            self.notifier.send("rip_done", "Ready in Jellyfin", "%s is in your library." % title)
+        elif kind == "rip" and job.get("status") == "failed":
+            self.notifier.send("rip_failed", "Rip failed", "%s: %s" % (title, job.get("error") or job.get("message") or "unknown error"))
+
+    def jobs_running(self):
+        out = {}
+        for kind in ("rip", "subs", "audio", "tidy", "prices", "jfimport"):
+            svc = getattr(self, kind, None)
+            try:
+                st = svc.status() if svc else None
+            except Exception:
+                st = None
+            job = (st or {}).get("job") if isinstance(st, dict) and "job" in (st or {}) else st
+            out[kind] = bool(isinstance(job, dict) and job.get("status") in ("starting", "scanning", "ripping", "encoding", "moving",
+                                                                              "subtitles", "running", "working", "matching", "applying"))
+        return out
+
+    def live_state(self):
+        """Small snapshot for the live event stream: job progress, queue sizes and library counts."""
+        def job_of(svc, keys):
+            lock, job = getattr(svc, "lock", None), getattr(svc, "job", None)
+            if not job:
+                return None
+            if lock:
+                with lock:
+                    job = dict(job)
+            return {k: job.get(k) for k in keys if k in job}
+        return {"rip": job_of(self.rip, ("id", "status", "stage", "percent", "message", "disc_id", "disc_title", "mode")),
+                "subs": job_of(self.subs, ("status", "index", "total", "current")),
+                "audio": job_of(self.audio, ("status", "index", "total", "current")),
+                "prices": job_of(self.prices, ("status", "done", "total")),
+                "tidy": job_of(self.tidy, ("status", "done", "total")),
+                "autorip": {"waiting": bool(self.autorip.waiting), "last": self.autorip.last},
+                "scans": self.db.scan_counts(), "stats": self.db.stats()}
+
+    def ready(self):
+        """Readiness: the database answers and the data folder is writable."""
+        problems = []
+        try:
+            self.db.ping()
+        except Exception as exc:
+            problems.append("database: %s" % exc)
+        probe = os.path.join(self.data_dir, ".ready-%s" % uuid.uuid4().hex[:8])
+        try:
+            with open(probe, "w") as fh:
+                fh.write("ok")
+            os.unlink(probe)
+        except OSError as exc:
+            problems.append("data folder: %s" % (exc.strerror or exc))
+        return problems
 
     def close(self):
+        self.stopping.set()
         self.rip.cancel()
         self.subs.cancel()
         self.audio.cancel()
         self.tidy.cancel()
         self.prices.cancel()
+        self.autorip.stop()
+        with self._refresh_lock:
+            if self._refresh_timer:
+                self._refresh_timer.cancel()
         self.scanner.stop()
         if self.backups:
             self.backups.stop()
@@ -96,7 +197,7 @@ class App:
                 data = self.tmdb().download_image("/" + name)
             except SourceError:
                 return None
-            tmp = path + ".part"
+            tmp = "%s.%s.part" % (path, uuid.uuid4().hex[:8])
             with open(tmp, "wb") as fh:
                 fh.write(data)
             os.replace(tmp, path)
@@ -114,7 +215,31 @@ class App:
         root = root_for(self.config, disc["kind"])
         res = export_disc(disc, root, self.poster_bytes, overwrite)
         self.db.mark_exported(disc["id"])
+        self.after_import()
         return res
+
+    def after_import(self, delay=20.0):
+        """A movie or its metadata just landed in the library folder: ask Jellyfin to scan, at most once per `delay`
+        seconds however many land (so a batch export triggers one scan, not hundreds)."""
+        c = self.config
+        if not (c.get("jellyfin_auto_refresh") and c.get("jellyfin_url") and c.get("jellyfin_api_key")):
+            return False
+
+        def fire():
+            with self._refresh_lock:
+                self._refresh_timer = None
+            try:
+                self.jellyfin().refresh_library()
+                self.metrics.inc("shelf2server_jellyfin_refresh_total")
+            except SourceError as exc:
+                log.warning("Jellyfin library refresh failed: %s", exc)
+        with self._refresh_lock:
+            if self._refresh_timer:
+                return True
+            self._refresh_timer = threading.Timer(delay, fire)
+            self._refresh_timer.daemon = True
+            self._refresh_timer.start()
+        return True
 
     def sync_jellyfin(self):
         client = self.jellyfin()

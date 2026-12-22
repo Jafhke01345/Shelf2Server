@@ -447,8 +447,7 @@ class RipApi(ApiCase, RipCase):
         self.assertEqual(self.c.call("POST", "/api/rip/cancel", {})[1], {"cancelled": False})
 
     def test_rip_routes_need_login_when_password_set(self):
-        self.app.config.update({"password_hash": __import__("shelf2server.auth", fromlist=["x"]).hash_password("pw")})
-        self.app.auth = __import__("shelf2server.auth", fromlist=["x"]).Auth(self.app.data_dir, self.app.password_hash)
+        self.app.auth.create_user("admin", "password1", "admin")
         for m, p in (("GET", "/api/rip"), ("GET", "/api/rip/drives"), ("POST", "/api/rip/start")):
             self.assertEqual(self.c.call(m, p, {} if m == "POST" else None)[0], 401, p)
 

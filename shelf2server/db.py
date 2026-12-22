@@ -1,8 +1,10 @@
 """SQLite storage: discs, scan queue and lookup cache. Schema changes go through MIGRATIONS."""
 import json
+import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from .cleaning import folder_name
 
@@ -85,7 +87,74 @@ MIGRATIONS = [
     ALTER TABLE discs ADD COLUMN price_query TEXT NOT NULL DEFAULT '';
     ALTER TABLE discs ADD COLUMN price_data TEXT NOT NULL DEFAULT '';
     """,
+    # Accounts: users with roles, server-side sessions, API tokens, an append-only audit trail and job history.
+    """
+    CREATE TABLE users(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+      display_name TEXT NOT NULL DEFAULT '',
+      password_hash TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT 'viewer',
+      totp_secret TEXT NOT NULL DEFAULT '',
+      disabled INTEGER NOT NULL DEFAULT 0,
+      source TEXT NOT NULL DEFAULT 'local',
+      subject TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      last_login_at TEXT
+    );
+    CREATE TABLE sessions(
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at REAL NOT NULL,
+      expires_at REAL NOT NULL,
+      last_seen_at REAL NOT NULL,
+      auth_at REAL NOT NULL,
+      ip TEXT NOT NULL DEFAULT '',
+      user_agent TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_sessions_user ON sessions(user_id);
+    CREATE TABLE api_tokens(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT '',
+      token_hash TEXT NOT NULL UNIQUE,
+      prefix TEXT NOT NULL DEFAULT '',
+      role TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      expires_at REAL
+    );
+    CREATE TABLE audit(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts TEXT NOT NULL,
+      user_id INTEGER,
+      username TEXT NOT NULL DEFAULT '',
+      ip TEXT NOT NULL DEFAULT '',
+      action TEXT NOT NULL,
+      target TEXT NOT NULL DEFAULT '',
+      status INTEGER NOT NULL DEFAULT 0,
+      detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_audit_ts ON audit(ts);
+    CREATE TABLE jobs(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      kind TEXT NOT NULL,
+      status TEXT NOT NULL,
+      disc_id INTEGER,
+      title TEXT NOT NULL DEFAULT '',
+      started_by TEXT NOT NULL DEFAULT '',
+      started_at TEXT,
+      finished_at TEXT,
+      message TEXT NOT NULL DEFAULT '',
+      detail TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX idx_jobs_kind ON jobs(kind, id);
+    """,
 ]
+# Tables that belong to the running server rather than the library: a restore must never roll them back
+# (restoring an old backup must not delete accounts and leave the server open, or resurrect revoked tokens).
+AUTH_TABLES = ("users", "sessions", "api_tokens", "audit")
 
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
@@ -438,12 +507,66 @@ class Database:
             dst.close()
 
     def restore_from(self, path):
-        src = sqlite3.connect("file:%s?mode=ro" % path, uri=True)
+        src = sqlite3.connect(Path(os.path.abspath(path)).as_uri() + "?mode=ro", uri=True)
         try:
             src.execute("SELECT COUNT(*) FROM discs").fetchone()
             with self._lock:
+                keep = {t: self._table_rows(t) for t in AUTH_TABLES}
                 src.backup(self.conn)
                 self._migrate()
+                # Accounts, sessions, tokens and the audit trail stay as they are now (see AUTH_TABLES).
+                self.conn.execute("BEGIN")
+                try:
+                    self.conn.execute("PRAGMA defer_foreign_keys=ON")
+                    for t in AUTH_TABLES:
+                        self.conn.execute("DELETE FROM %s" % t)
+                    for t in AUTH_TABLES:
+                        cols, rows = keep[t]
+                        if rows:
+                            self.conn.executemany("INSERT INTO %s(%s) VALUES(%s)" % (t, ",".join(cols), ",".join("?" * len(cols))), rows)
+                    self.conn.execute("COMMIT")
+                except Exception:
+                    self.conn.execute("ROLLBACK")
+                    raise
         finally:
             src.close()
         self._changed()
+
+    def _table_rows(self, table):
+        cur = self.conn.execute("SELECT * FROM %s" % table)
+        return [d[0] for d in cur.description], [tuple(r) for r in cur.fetchall()]
+
+    # -- job history ----------------------------------------------------------
+    def add_job(self, kind, status, disc_id=None, title="", started_by="", started_at=None, finished_at=None, message="", detail=None):
+        self._run("INSERT INTO jobs(kind,status,disc_id,title,started_by,started_at,finished_at,message,detail) VALUES(?,?,?,?,?,?,?,?,?)",
+                  (kind, status, disc_id, title or "", started_by or "", _iso(started_at), _iso(finished_at), (message or "")[:500],
+                   json.dumps(detail or {})))
+
+    def list_jobs(self, kind=None, limit=50):
+        limit = max(1, min(int(limit), 500))
+        if kind:
+            return self._all("SELECT * FROM jobs WHERE kind=? ORDER BY id DESC LIMIT ?", (kind, limit))
+        return self._all("SELECT * FROM jobs ORDER BY id DESC LIMIT ?", (limit,))
+
+    # -- retention --------------------------------------------------------------
+    def prune(self, scan_days=0, audit_days=0, job_days=0):
+        """Delete finished scans, audit entries and job history older than the given number of days (0 keeps all)."""
+        out = {}
+        with self._lock:
+            for key, days, sql in (("scans", scan_days, "DELETE FROM scans WHERE status IN ('saved','dismissed','duplicate') AND updated_at < ?"),
+                                   ("audit", audit_days, "DELETE FROM audit WHERE ts < ?"),
+                                   ("jobs", job_days, "DELETE FROM jobs WHERE COALESCE(finished_at, started_at) < ?")):
+                if days and int(days) > 0:
+                    cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    out[key] = self.conn.execute(sql, (cutoff,)).rowcount
+        return out
+
+    def ping(self):
+        with self._lock:
+            return self.conn.execute("SELECT 1").fetchone()[0] == 1
+
+
+def _iso(ts):
+    if ts is None or isinstance(ts, str):
+        return ts
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

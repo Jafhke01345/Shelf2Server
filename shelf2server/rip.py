@@ -176,6 +176,65 @@ def parse_titles(lines):
     return {"disc_name": disc_name, "titles": rows, "main": main["id"] if main else None}
 
 
+def eject_command(device, platform=None):
+    """The command that opens the tray of `device` (e.g. /dev/sr0, D:), or None."""
+    platform = platform or sys.platform
+    if platform.startswith("linux") and shutil.which("eject"):
+        return ["eject", device] if device else ["eject"]
+    if platform == "darwin" and shutil.which("drutil"):
+        return ["drutil", "tray", "eject"]
+    if platform.startswith("win") and device and re.match(r"^[A-Za-z]:\\?$", device):
+        ps = shutil.which("powershell") or shutil.which("pwsh")
+        if ps:
+            return [ps, "-NoProfile", "-Command",
+                    "(New-Object -ComObject Shell.Application).Namespace(17).ParseName('%s').InvokeVerb('Eject')" % device[:2]]
+    return None
+
+
+def eject(device):
+    cmd = eject_command(device)
+    if not cmd:
+        return False
+    try:
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30, check=False)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def pick_main(titles, runtime_minutes=0):
+    """Choose the main feature and say how sure we are: (title id or None, reason, sure).
+
+    Longest-title-wins goes wrong on discs with decoy playlists (dozens of near-identical "main" titles) and on
+    discs that carry several language versions of the film. With the TMDB runtime known, prefer titles within a
+    few minutes of it; among those (or among near-duplicates), prefer more chapters, then the bigger file, then
+    the lower title number (decoys are usually appended after the real one)."""
+    rows = [t for t in titles if t.get("seconds", 0) > 0]
+    if not rows:
+        return None, "No titles on the disc", False
+    longest = max(t["seconds"] for t in rows)
+
+    def key(t):
+        return (t.get("chapters", 0), t.get("size", 0), -t["id"])
+    target = int(runtime_minutes or 0) * 60
+    if target:
+        tol = max(240, target * 0.06)
+        near = [t for t in rows if abs(t["seconds"] - target) <= tol]
+        if near:
+            best = max(near, key=key)
+            similar = [t for t in near if abs(t["seconds"] - best["seconds"]) <= 60]
+            if len(similar) > 3:
+                return best["id"], "%d titles look like the movie (copy-protection playlists); picked title %d" % (len(similar), best["id"]), False
+            return best["id"], "Title %d matches the %d-minute runtime from TMDB" % (best["id"], target // 60), True
+    cands = [t for t in rows if t["seconds"] >= longest - 120]
+    best = max(cands, key=key)
+    if len(cands) > 3:
+        return best["id"], "%d long titles look alike; picked title %d" % (len(cands), best["id"]), False
+    if longest < 45 * 60:
+        return best["id"], "The longest title is only %d minutes" % (longest // 60), False
+    return best["id"], "Longest title", True
+
+
 def parse_presets(text):
     """HandBrakeCLI --preset-list: categories end in '/', preset names are indented 4 spaces."""
     names = []
@@ -281,6 +340,16 @@ class RipService:
         return {"makemkv": bool(t["makemkv"]), "handbrake": bool(t["handbrake"]),
                 "makemkv_path": t["makemkv"] or "", "handbrake_path": t["handbrake"] or ""}
 
+    def drive_device(self, index):
+        """Best-effort OS device for a MakeMKV drive index (for eject)."""
+        try:
+            for d in self.drives():
+                if d["index"] == index:
+                    return d.get("device") or ""
+        except RipError:
+            pass
+        return ""
+
     def _need_makemkv(self):
         path = self.tools()["makemkv"]
         if not path:
@@ -385,7 +454,8 @@ class RipService:
             self.job = dict({"id": self._counter, "mode": mode, "status": "starting", "stage": "Starting", "percent": 0.0,
                              "message": "", "disc_id": disc["id"], "disc_title": disc["title"], "drive": 0,
                              "title_id": None, "remux": False, "preset": "", "custom_args": "", "keep_original": False, "ripped": False,
-                             "started_at": time.time(), "finished_at": None, "output": "", "error": "", "subs": "", "subs_note": ""}, **kw)
+                             "started_at": time.time(), "finished_at": None, "output": "", "error": "", "subs": "", "subs_note": "",
+                             "started_by": self.app.current_username()}, **kw)
             return self.job
 
     def start(self, disc_id, drive=None, title=None, remux=None, preset=None, keep_original=False, custom_args=None):
@@ -445,7 +515,7 @@ class RipService:
         with self.lock:
             if not self.job or self.job["status"] not in ACTIVE:
                 return False
-            self._cancel = True
+            self._cancel = self.job["id"]
             self.app.subs.cancel()
             if self._proc:
                 try:
@@ -470,13 +540,15 @@ class RipService:
             job.update(kw)
 
     def _check_cancel(self):
-        if self._cancel:
+        # The flag names the job it was meant for, so a late Cancel can never stop the next job.
+        if self._cancel and self.job and self._cancel == self.job["id"]:
             raise _Cancelled()
 
     def _run(self, job, disc, mk, base):
         try:
             self._work(job, disc, mk, base)
             self._set(job, status="done", stage="Done", percent=100.0, message="Ready in your Jellyfin folder")
+            self.app.after_import()
         except _Cancelled:
             self._set(job, status="cancelled", stage="Cancelled", message=self._kept_note(job, "Cancelled."))
         except (RipError, ExportError) as exc:
@@ -491,10 +563,13 @@ class RipService:
             self._set(job, status="failed", stage="Failed", error=msg, message=msg)
         finally:
             self._cleanup()
+            if job["mode"] == "rip" and job.get("ripped") and self.app.config.get("rip_auto_eject"):
+                eject(job.get("device") or self.drive_device(job["drive"]))
             self._set(job, finished_at=time.time())
             with self.lock:
                 self.history.append(dict(job))
                 self.history = self.history[-20:]
+            self.app.record_job("rip", dict(job))
 
     @staticmethod
     def _kept_note(job, msg):
@@ -525,7 +600,17 @@ class RipService:
     def _rip(self, job, disc, mk, base):
         self._set(job, status="scanning", stage="Reading disc", message="Reading titles from the disc")
         info = self.titles(job["drive"])
-        wanted = job["title_id"] if job["title_id"] is not None else info["main"]
+        if job["title_id"] is not None:
+            wanted = job["title_id"]
+        else:
+            try:
+                runtime = int(disc.get("runtime") or 0)
+            except (TypeError, ValueError):
+                runtime = 0
+            wanted, why, sure = pick_main(info["titles"], runtime)
+            self._set(job, title_reason=why, title_sure=sure)
+            if not sure and self.app.config.get("rip_strict_title"):
+                raise RipError("Not sure which title is the movie (%s). Open Rip, pick the title, and start again." % why)
         chosen = next((t for t in info["titles"] if t["id"] == wanted), None)
         if not chosen:
             raise RipError("Title %s is not on this disc" % wanted)
@@ -638,7 +723,7 @@ class RipService:
             raise RipError("Could not run %s (%s)" % (os.path.basename(cmd[0]), exc.strerror or exc))
         with self.lock:
             self._proc = proc
-        if self._cancel:
+        if self._cancel and self.job and self._cancel == self.job["id"]:
             proc.terminate()
         tail = deque(maxlen=12)
         try:

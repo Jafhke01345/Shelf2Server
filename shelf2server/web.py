@@ -1,23 +1,33 @@
 """HTTP layer: JSON API + static web app, on the standard library only."""
+import csv
+import io
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import secrets
+import socket
+import threading
 import time
+import uuid
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 from . import __version__
-from .auth import hash_password, verify_password
+from .auth import LOCAL_USER, REAUTH_WINDOW, ROLES, AuthError, role_at_least, totp_secret, totp_uri
 from .backup import BackupError
 from .branding import DONATIONS
-from .config import SECRETS
+from .config import DIR_KEYS, SECRETS, SENSITIVE, TOOL_KEYS, PathError, check_dir, check_tool_path
 from .db import DISC_FIELDS, DuplicateError
 from .jellyfin import ExportError
 from .matcher import brief, search_candidates
+from .notify import EVENTS
+from .offsite import OffsiteError
+from .oidc import OidcError
 from .portability import export_csv, import_csv
 from .prices import FRESH_DAYS, default_query
 from .rip import RipError
@@ -28,24 +38,47 @@ from .subs import SubsError
 from .sources import SourceError
 
 log = logging.getLogger("shelf2server.web")
+access_log = logging.getLogger("shelf2server.access")
 STATIC = Path(__file__).parent / "static"
 MAX_BODY = 10 * 1024 * 1024
 ROUTES = []
+LOOPBACK_NAMES = {"localhost", "127.0.0.1", "[::1]", "::1"}
+SSE_SLOTS = threading.BoundedSemaphore(int(os.environ.get("UPC_MAX_EVENT_STREAMS", "16")))
+_mfa_pending = {}
 
 
 class HttpError(Exception):
-    def __init__(self, status, message):
+    def __init__(self, status, message, **extra):
         super().__init__(message)
-        self.status, self.message = status, message
+        self.status, self.message, self.extra = status, message, extra
 
 
-def route(method, pattern, public=False):
-    rx = re.compile("^" + re.sub(r"<(\w+)>", r"(?P<\1>[^/]+)", pattern) + "$")
+def route(method, pattern, public=False, role=None, audit=True):
+    """Register a handler. Path parameters whose name ends in 'id' only match digits.
+    role: the least role that may call it (default: viewer for GET, operator for anything that changes things)."""
+    def conv(m):
+        name = m.group(1)
+        return r"(?P<%s>\d+)" % name if name.endswith("id") else r"(?P<%s>[^/]+)" % name
+    rx = re.compile("^" + re.sub(r"<(\w+)>", conv, pattern) + "$")
+    need = role or ("viewer" if method == "GET" else "operator")
 
     def deco(fn):
-        ROUTES.append((method, rx, fn, public))
+        ROUTES.append((method, rx, fn, public, need, audit and method != "GET", pattern))
         return fn
     return deco
+
+
+def _int(value, label="number"):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise HttpError(400, "Invalid %s" % label)
+
+
+def _intlist(values, label="ids"):
+    if not isinstance(values, list):
+        raise HttpError(400, "Invalid %s" % label)
+    return [_int(v, label) for v in values]
 
 
 # ---------------------------------------------------------------- public routes
@@ -54,45 +87,350 @@ def health(h):
     h.send_json({"ok": True, "version": __version__})
 
 
+@route("GET", "/api/ready", public=True)
+def ready(h):
+    problems = h.app.ready()
+    h.send_json({"ready": not problems, "problems": problems}, 200 if not problems else 503)
+
+
 @route("GET", "/api/state", public=True)
 def state(h):
     app = h.app
-    ok = h.authenticated()
-    out = {"version": __version__, "auth_required": app.auth.enabled, "authenticated": ok, "donate": DONATIONS}
+    ok = h.user is not None
+    out = {"version": __version__, "auth_required": app.auth.enabled, "authenticated": ok, "donate": DONATIONS,
+           "oidc": app.oidc.public(), "setup_token_required": bool(app.setup_token) and not app.auth.enabled}
     if ok:
-        out.update(config=app.config.public(), stats=app.db.stats(), scans=app.db.scan_counts(),
+        out.update(config=_public_config(app), stats=app.db.stats(), scans=app.db.scan_counts(),
                    rip=dict(app.rip.tools_public(), **app.subs.tools_public(), **app.audio.tools_public()),
-                   prices=app.prices.status()["sources"])
+                   prices=app.prices.status()["sources"], user=h.public_me(), roles=list(ROLES))
     h.send_json(out)
 
 
-@route("POST", "/api/login", public=True)
+@route("POST", "/api/login", public=True, audit=False)
 def login(h):
     body = h.json()
-    token = h.app.auth.login(h.client_address[0], str(body.get("password", "")))
-    if token is None:
+    username = str(body.get("username") or "admin")[:64]
+    status, token, user = h.app.auth.login(h.client_ip(), str(body.get("password", ""))[:1024], username,
+                                           str(body.get("code", ""))[:12], h.headers.get("User-Agent", ""))
+    if status == "throttled":
+        h.app.auth.audit({"username": username}, h.client_ip(), "login.throttled", username, 429)
         raise HttpError(429, "Too many attempts. Wait a few minutes and try again.")
-    if not token:
+    if status == "mfa":
+        raise HttpError(401, "Enter the 6-digit code from your authenticator app", mfa_required=True)
+    if status != "ok":
+        h.app.metrics.inc("shelf2server_login_failures_total")
+        h.app.auth.audit({"username": username}, h.client_ip(), "login.failed", username, 401)
         time.sleep(0.5)
-        raise HttpError(401, "Wrong password")
-    h.send_json({"ok": True}, cookie=h.session_cookie(token))
+        raise HttpError(401, "Wrong username or password" if body.get("username") else "Wrong password")
+    h.app.auth.audit(user, h.client_ip(), "login", username, 200)
+    h.send_json({"ok": True, "user": h.app.auth.public_user(user)}, cookie=h.session_cookie(token))
 
 
-@route("POST", "/api/logout", public=True)
+@route("POST", "/api/logout", public=True, audit=False)
 def logout(h):
+    if h.session_token:
+        h.app.auth.end_session(h.session_token)
+        h.app.auth.audit(h.user, h.client_ip(), "logout", "", 200)
     h.send_json({"ok": True}, cookie=h.session_cookie("", expire=True))
 
 
+# ---------------------------------------------------------------- single sign-on (OpenID Connect)
+@route("GET", "/api/oidc/login", public=True)
+def oidc_login(h):
+    if not h.app.oidc.enabled:
+        raise HttpError(404, "Single sign-on is not set up")
+    try:
+        url, st = h.app.oidc.begin(h.base_url())
+    except OidcError as exc:
+        raise HttpError(502, str(exc))
+    h.redirect(url, cookies=["oidc_state=%s; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=600%s" % (st, h.secure_attr())])
+
+
+@route("GET", "/api/oidc/callback", public=True)
+def oidc_callback(h):
+    clear = "oidc_state=; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=0%s" % h.secure_attr()
+    if h.query.get("error"):
+        return h.send_html_redirect("/", [clear], status=401, message="Single sign-on was cancelled or refused.")
+    try:
+        claims = h.app.oidc.finish(h.query.get("state", ""), h.query.get("code", ""), h.cookie("oidc_state"))
+        user = h.app.oidc.user_for(claims)
+    except (OidcError, AuthError) as exc:
+        h.app.auth.audit({"username": "sso"}, h.client_ip(), "login.sso_failed", "", 401, str(exc))
+        return h.send_html_redirect("/", [clear], status=401, message=str(exc))
+    token = h.app.auth.start_session(user["id"], h.client_ip(), h.headers.get("User-Agent", ""))
+    h.app.auth.audit(user, h.client_ip(), "login.sso", user["username"], 200)
+    # A same-site page that refreshes to the app, so the SameSite=Strict session cookie is sent on the next request.
+    h.send_html_redirect("/", [clear, h.session_cookie(token)])
+
+
+# ---------------------------------------------------------------- my account
+@route("GET", "/api/me")
+def me(h):
+    h.send_json(h.public_me())
+
+
+@route("GET", "/api/me/sessions")
+def me_sessions(h):
+    h.need_account()
+    h.send_json({"sessions": h.app.auth.list_sessions(h.user["id"], h.session_token)})
+
+
+@route("POST", "/api/me/sessions/revoke", role="viewer")
+def me_sessions_revoke(h):
+    b = h.json()
+    h.need_account()
+    if b.get("all"):
+        n = h.app.auth.revoke_sessions(h.user["id"], keep_token=h.session_token)
+    else:
+        n = h.app.auth.revoke_session_prefix(h.user["id"], str(b.get("id", "")))
+    h.send_json({"revoked": n})
+
+
+@route("POST", "/api/me/mfa/setup", role="viewer")
+def me_mfa_setup(h):
+    h.json()
+    h.need_account(local=True)
+    secret = totp_secret()
+    _mfa_pending[h.user["id"]] = (secret, time.time())
+    h.send_json({"secret": secret, "uri": totp_uri(secret, h.user["username"])})
+
+
+@route("POST", "/api/me/mfa/enable", role="viewer")
+def me_mfa_enable(h):
+    b = h.json()
+    h.need_account(local=True)
+    secret, at = _mfa_pending.get(h.user["id"], (None, 0))
+    if not secret or time.time() - at > 900:
+        raise HttpError(400, "Start the setup again")
+    try:
+        h.app.auth.mfa_enable(h.user["id"], secret, b.get("code"))
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    _mfa_pending.pop(h.user["id"], None)
+    h.send_json({"ok": True})
+
+
+@route("POST", "/api/me/mfa/disable", role="viewer")
+def me_mfa_disable(h):
+    b = h.json()
+    h.need_account(local=True)
+    try:
+        h.app.auth.mfa_disable(h.user["id"], str(b.get("password", "")))
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    h.send_json({"ok": True})
+
+
+@route("GET", "/api/me/export")
+def me_export(h):
+    """Everything stored about the signed-in person: profile, sessions, tokens and their audit entries."""
+    h.need_account()
+    rows, _ = h.app.auth.audit_list(1000, 0, username=h.user["username"])
+    data = {"user": h.public_me(), "sessions": h.app.auth.list_sessions(h.user["id"]),
+            "tokens": h.app.auth.list_tokens(h.user["id"]), "audit": rows}
+    h.send_bytes(json.dumps(data, indent=1).encode(), "application/json",
+                 {"Content-Disposition": 'attachment; filename="shelf2server-my-data.json"', "Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------- API tokens
+@route("GET", "/api/tokens")
+def tokens(h):
+    h.need_account()
+    everyone = h.query.get("all") == "1" and role_at_least(h.user["role"], "admin")
+    h.send_json({"tokens": h.app.auth.list_tokens(None if everyone else h.user["id"])})
+
+
+@route("POST", "/api/tokens", role="viewer")
+def token_create(h):
+    b = h.json()
+    h.need_account()
+    if h.via_token:
+        raise HttpError(403, "API tokens cannot create more tokens")
+    try:
+        token, tid = h.app.auth.create_token(h.user["id"], str(b.get("name") or "token"), b.get("role") or None, b.get("days") or None)
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    h.audit_detail = "token %d" % tid
+    h.send_json({"id": tid, "token": token, "note": "Copy this now: it is shown only once."}, 201)
+
+
+@route("DELETE", "/api/tokens/<token_id>", role="viewer")
+def token_delete(h, token_id):
+    h.need_account()
+    owner = None if role_at_least(h.user["role"], "admin") else h.user["id"]
+    if not h.app.auth.revoke_token(int(token_id), owner):
+        raise HttpError(404, "No such token")
+    h.send_json({"ok": True})
+
+
+# ---------------------------------------------------------------- users (admin)
+def _first_account_allowed(h, body):
+    """With no accounts yet, the first one may be made by anyone who can reach the app: on this computer, or with the
+    setup code printed in the server's console when it listens on the network."""
+    if h.app.setup_token and not secrets.compare_digest(str(body.get("setup_token", "")), h.app.setup_token):
+        raise HttpError(403, "Enter the setup code shown in the server's console or log", setup_token_required=True)
+
+
+@route("GET", "/api/users", role="admin")
+def users(h):
+    h.send_json({"users": h.app.auth.list_users(), "roles": list(ROLES)})
+
+
+@route("POST", "/api/users", role="admin")
+def user_create(h):
+    b = h.json()
+    if not h.app.auth.enabled:
+        _first_account_allowed(h, b)
+    h.require_recent_auth()
+    try:
+        u = h.app.auth.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role") or "viewer"),
+                                   str(b.get("display_name") or ""))
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    h.audit_target, h.audit_detail = u["username"], "role=%s" % u["role"]
+    h.send_json(h.app.auth.public_user(u), 201)
+
+
+@route("PUT", "/api/users/<user_id>", role="admin")
+def user_update(h, user_id):
+    b = h.json()
+    h.require_recent_auth()
+    try:
+        u = h.app.auth.update_user(int(user_id), h.user["id"], role=b.get("role"), disabled=b.get("disabled"),
+                                   display_name=b.get("display_name"), password=b.get("password") or None,
+                                   reset_mfa=bool(b.get("reset_mfa")))
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    h.audit_target = u["username"]
+    h.audit_detail = "changed " + ", ".join(k for k in ("role", "disabled", "display_name", "password", "reset_mfa") if b.get(k) not in (None, ""))
+    h.send_json(h.app.auth.public_user(u))
+
+
+@route("DELETE", "/api/users/<user_id>", role="admin")
+def user_delete(h, user_id):
+    h.require_recent_auth()
+    try:
+        u = h.app.auth.delete_user(int(user_id), h.user["id"])
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    h.audit_target = u["username"]
+    h.send_json({"ok": True})
+
+
+@route("POST", "/api/users/<user_id>/revoke-sessions", role="admin")
+def user_revoke(h, user_id):
+    h.json()
+    h.send_json({"revoked": h.app.auth.revoke_sessions(int(user_id))})
+
+
+# ---------------------------------------------------------------- audit log and job history
+@route("GET", "/api/audit", role="admin")
+def audit(h):
+    q = h.query
+    rows, total = h.app.auth.audit_list(_int(q.get("limit", 100), "limit"), _int(q.get("offset", 0), "offset"),
+                                        q.get("q", "")[:100], q.get("user", "")[:64])
+    h.send_json({"entries": rows, "total": total})
+
+
+def _csv_safe(v):
+    s = "" if v is None else str(v)
+    return "'" + s if s[:1] in ("=", "+", "-", "@", "\t", "\r") else s
+
+
+@route("GET", "/api/audit.csv", role="admin")
+def audit_csv(h):
+    rows, _ = h.app.auth.audit_list(1000, 0, h.query.get("q", "")[:100], h.query.get("user", "")[:64])
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    cols = ("id", "ts", "username", "ip", "action", "target", "status", "detail")
+    w.writerow(cols)
+    for r in rows:
+        w.writerow([_csv_safe(r[k]) for k in cols])
+    h.send_bytes(buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8",
+                 {"Content-Disposition": 'attachment; filename="shelf2server-audit-%s.csv"' % time.strftime("%Y%m%d")})
+
+
+@route("GET", "/api/jobs")
+def jobs(h):
+    rows = h.app.db.list_jobs(h.query.get("kind") or None, _int(h.query.get("limit", 50), "limit"))
+    for r in rows:
+        try:
+            r["detail"] = json.loads(r["detail"] or "{}")
+        except ValueError:
+            r["detail"] = {}
+    h.send_json({"jobs": rows})
+
+
+# ---------------------------------------------------------------- monitoring
+@route("GET", "/metrics", public=True)
+def metrics(h):
+    if os.environ.get("UPC_METRICS_PUBLIC") != "1":
+        if h.user is None:
+            raise HttpError(401, "Sign in required")
+        if not role_at_least(h.user["role"], "admin"):
+            raise HttpError(403, "Only admins can read metrics")
+    h.send_bytes(h.app.metrics.render(h.app).encode("utf-8"), "text/plain; version=0.0.4; charset=utf-8", {"Cache-Control": "no-store"})
+
+
+@route("GET", "/api/events")
+def events(h):
+    """Server-sent events: a 'state' event whenever job progress, queues or counts change, and a ping every 15 s."""
+    if not SSE_SLOTS.acquire(blocking=False):
+        raise HttpError(503, "Too many live connections")
+    try:
+        h.close_connection = True
+        h.status_sent = 200
+        h.send_response(200)
+        h.send_header("Content-Type", "text/event-stream")
+        h.send_header("Cache-Control", "no-store")
+        h.send_header("X-Accel-Buffering", "no")
+        h._headers()
+        h.end_headers()
+        if h.command == "HEAD":
+            return
+        h.wfile.write(b"retry: 3000\n\n")
+        h.wfile.flush()
+        last, last_send, end = None, time.time(), time.time() + float(os.environ.get("UPC_EVENT_STREAM_SECONDS", "1800"))
+        while time.time() < end and not h.app.stopping.is_set():
+            snap = json.dumps(h.app.live_state(), sort_keys=True)
+            if snap != last:
+                h.wfile.write(("event: state\ndata: %s\n\n" % snap).encode("utf-8"))
+                h.wfile.flush()
+                last, last_send = snap, time.time()
+            elif time.time() - last_send > 15:
+                h.wfile.write(b": ping\n\n")
+                h.wfile.flush()
+                last_send = time.time()
+            h.app.stopping.wait(1.0)
+    except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+        pass
+    finally:
+        SSE_SLOTS.release()
+
+
 # ---------------------------------------------------------------- settings
+def paths_locked():
+    return os.environ.get("UPC_LOCK_PATHS") == "1"
+
+
+def _public_config(app):
+    out = app.config.public()
+    out["password_set"] = app.auth.enabled
+    out["paths_locked"] = paths_locked()
+    out["offsite"] = app.offsite.status()
+    return out
+
+
 @route("GET", "/api/config")
 def get_config(h):
-    h.send_json(h.app.config.public())
+    h.send_json(_public_config(h.app))
 
 
-@route("PUT", "/api/config")
+@route("PUT", "/api/config", role="admin")
 def put_config(h):
     body = h.json()
-    changes = {k: v for k, v in body.items() if k not in ("clear", "password_hash")}
+    app = h.app
+    changes = {k: v for k, v in body.items() if k not in ("clear", "password_hash", "setup_token")}
     # Secret fields are only replaced when a new value is typed; blank means "keep".
     for secret in SECRETS:
         if not str(changes.get(secret, "")).strip():
@@ -102,11 +440,31 @@ def put_config(h):
             changes[key] = ""
     if changes.get("ui_mode") not in (None, "simple", "advanced"):
         changes.pop("ui_mode")
-    h.app.config.update(changes)
-    h.send_json(h.app.config.public())
+    if changes.get("oidc_default_role") not in (None, "") + ROLES:
+        raise HttpError(400, "Unknown role for SSO users")
+    # Programs the server runs, folders it writes into, sign-in and backup targets: validated, admin only,
+    # recent sign-in, and (programs and folders) lockable with UPC_LOCK_PATHS=1.
+    touched = sorted(k for k in changes if k in SENSITIVE and str("" if changes[k] is None else changes[k]).strip() != str(app.config.get(k) or ""))
+    if touched:
+        if paths_locked() and any(k in TOOL_KEYS or k in DIR_KEYS for k in touched):
+            raise HttpError(403, "Program paths and folders are locked on this server (UPC_LOCK_PATHS). Set them with environment variables.")
+        try:
+            for k in touched:
+                if k in TOOL_KEYS:
+                    changes[k] = check_tool_path(k, changes[k])
+                elif k in DIR_KEYS:
+                    changes[k] = check_dir(k, changes[k], app.data_dir)
+        except PathError as exc:
+            raise HttpError(400, str(exc))
+        h.require_recent_auth()
+    shown = sorted(k for k in changes if k not in SECRETS)
+    hidden = sorted(k for k in changes if k in SECRETS)
+    h.audit_detail = ("changed " + ", ".join(shown))[:800] + (("; secrets: " + ", ".join(hidden)) if hidden else "")
+    app.config.update(changes)
+    h.send_json(_public_config(app))
 
 
-@route("POST", "/api/config/test")
+@route("POST", "/api/config/test", role="admin")
 def test_config(h):
     target, app = h.json().get("target"), h.app
     try:
@@ -135,11 +493,25 @@ def test_config(h):
             if not bits:
                 raise ExportError("No folders are set yet")
             msg = "%s folder%s OK." % (" and ".join(bits), "s" if len(bits) > 1 else "")
+        elif target == "offsite":
+            app.offsite.test()
+            msg = "Uploaded a test file to the backup store."
+        elif target == "notify":
+            app.notifier.test()
+            msg = "Sent a test notification."
+        elif target == "oidc":
+            doc = app.oidc.discovery()
+            msg = "Found the SSO provider %s." % doc["issuer"]
         else:
             raise HttpError(400, "Unknown test")
         h.send_json({"ok": True, "message": msg})
-    except (SourceError, ExportError) as exc:
+    except (SourceError, ExportError, OffsiteError, OidcError, ValueError) as exc:
         h.send_json({"ok": False, "message": str(exc)})
+
+
+@route("GET", "/api/notify/events")
+def notify_events(h):
+    h.send_json({"events": [{"key": k, "label": v} for k, v in EVENTS.items()]})
 
 
 # ---------------------------------------------------------------- ripping (MakeMKV + HandBrake)
@@ -155,17 +527,17 @@ def rip_status(h):
     h.send_json(h.app.rip.status())
 
 
-@route("GET", "/api/rip/drives")
+@route("GET", "/api/rip/drives", role="operator")
 def rip_drives(h):
     h.send_json({"drives": _rip(h.app.rip.drives)})
 
 
-@route("POST", "/api/rip/titles")
+@route("POST", "/api/rip/titles", audit=False)
 def rip_titles(h):
     h.send_json(_rip(h.app.rip.titles, h.json().get("drive", h.app.config.get("rip_drive"))))
 
 
-@route("GET", "/api/rip/presets")
+@route("GET", "/api/rip/presets", role="operator")
 def rip_presets(h):
     names = h.app.rip.presets()
     h.send_json({"presets": names, "popular": h.app.rip.popular_presets(names)})
@@ -176,7 +548,8 @@ def rip_start(h):
     b = h.json()
     if "disc_id" not in b:
         raise HttpError(400, "Choose a disc from your library first")
-    h.send_json(_rip(h.app.rip.start, b["disc_id"], b.get("drive"), b.get("title"), b.get("remux"), b.get("preset"),
+    h.audit_target = "disc %s" % b["disc_id"]
+    h.send_json(_rip(h.app.rip.start, _int(b["disc_id"], "disc"), b.get("drive"), b.get("title"), b.get("remux"), b.get("preset"),
                      bool(b.get("keep_original")), b.get("custom_args")))
 
 
@@ -187,10 +560,11 @@ def process_disc(h):
         did = int(b.get("disc_id"))
     except (TypeError, ValueError):
         raise HttpError(400, "Choose a movie first")
+    h.audit_target = "disc %d" % did
     h.send_json(_rip(h.app.rip.process, did))
 
 
-@route("GET", "/api/setup")
+@route("GET", "/api/setup", role="operator")
 def setup_checks(h):
     h.send_json(setup.checks(h.app))
 
@@ -200,7 +574,35 @@ def rip_convert(h):
     b = h.json()
     if "disc_id" not in b:
         raise HttpError(400, "Choose a movie first")
-    h.send_json(_rip(h.app.rip.convert, b["disc_id"], b.get("preset"), bool(b.get("keep_original")), b.get("custom_args")))
+    h.audit_target = "disc %s" % b["disc_id"]
+    h.send_json(_rip(h.app.rip.convert, _int(b["disc_id"], "disc"), b.get("preset"), bool(b.get("keep_original")), b.get("custom_args")))
+
+
+@route("GET", "/api/autorip")
+def autorip_status(h):
+    h.send_json(h.app.autorip.status())
+
+
+@route("POST", "/api/autorip/queue", role="scanner")
+def autorip_queue(h):
+    b = h.json()
+    if b.get("remove") is not None:
+        return h.send_json(h.app.autorip.dequeue(_int(b["remove"], "disc")))
+    ids = _intlist(b.get("add") or [])
+    for i in ids:
+        if not h.app.db.get_disc(i):
+            raise HttpError(404, "Movie %d not found" % i)
+    h.send_json(h.app.autorip.enqueue(ids))
+
+
+@route("POST", "/api/jellyfin/refresh")
+def jf_refresh(h):
+    h.json()
+    try:
+        h.app.jellyfin().refresh_library()
+    except SourceError as exc:
+        raise HttpError(502, str(exc))
+    h.send_json({"ok": True, "message": "Jellyfin is scanning its library."})
 
 
 @route("POST", "/api/rip/cancel")
@@ -214,17 +616,22 @@ def subs_status(h):
     h.send_json(h.app.subs.status())
 
 
+def _one_disc_ids(h, b):
+    if b.get("disc_id") in (None, ""):
+        return None
+    try:
+        ids = [int(b["disc_id"])]
+    except (TypeError, ValueError):
+        raise HttpError(400, "Choose a movie first")
+    if not h.app.db.get_disc(ids[0]):
+        raise HttpError(404, "Movie not found")
+    h.audit_target = "disc %d" % ids[0]
+    return ids
+
+
 @route("POST", "/api/subs/start")
 def subs_start(h):
-    b = h.json()
-    ids = None
-    if b.get("disc_id") not in (None, ""):
-        try:
-            ids = [int(b["disc_id"])]
-        except (TypeError, ValueError):
-            raise HttpError(400, "Choose a movie first")
-        if not h.app.db.get_disc(ids[0]):
-            raise HttpError(404, "Movie not found")
+    ids = _one_disc_ids(h, h.json())
     try:
         h.send_json(h.app.subs.start(ids))
     except SubsError as exc:
@@ -244,15 +651,7 @@ def audio_status(h):
 
 @route("POST", "/api/audio/start")
 def audio_start(h):
-    b = h.json()
-    ids = None
-    if b.get("disc_id") not in (None, ""):
-        try:
-            ids = [int(b["disc_id"])]
-        except (TypeError, ValueError):
-            raise HttpError(400, "Choose a movie first")
-        if not h.app.db.get_disc(ids[0]):
-            raise HttpError(404, "Movie not found")
+    ids = _one_disc_ids(h, h.json())
     try:
         h.send_json(h.app.audio.start(ids))
     except AudioError as exc:
@@ -303,42 +702,70 @@ def tidy_undo(h):
         raise HttpError(400, str(exc))
 
 
-@route("POST", "/api/password")
+@route("POST", "/api/password", public=True, audit=False)
 def set_password(h):
+    """Set the first password (creates the 'admin' account), or change the signed-in person's own password.
+    An empty new password removes the last remaining account on a server that only listens on this computer."""
     body, app = h.json(), h.app
     if os.environ.get("UPC_PASSWORD"):
         raise HttpError(409, "The password is set by the UPC_PASSWORD environment variable.")
-    if app.auth.enabled and not verify_password(str(body.get("current", "")), app.password_hash()):
-        raise HttpError(403, "Current password is wrong")
     new = str(body.get("new", ""))
-    if new and len(new) < 8:
-        raise HttpError(400, "Use at least 8 characters")
-    app.config._data["password_hash"] = hash_password(new) if new else ""
-    app.config.update({})
-    cookie = h.session_cookie(app.auth.make_token()) if new else h.session_cookie("", expire=True)
-    h.send_json({"ok": True, "password_set": bool(new)}, cookie=cookie)
+    if not app.auth.enabled:
+        _first_account_allowed(h, body)
+        if not new:
+            raise HttpError(400, "Type a password")
+        try:
+            existing = app.auth.get_user_by_name("admin")
+            if existing:
+                app.auth.check_password(new)
+                app.auth.db._run("DELETE FROM users WHERE id=?", (existing["id"],))
+            user = app.auth.create_user("admin", new, "admin")
+        except AuthError as exc:
+            raise HttpError(exc.status, str(exc))
+        token = app.auth.start_session(user["id"], h.client_ip(), h.headers.get("User-Agent", ""))
+        app.auth.audit(user, h.client_ip(), "password.first", "admin", 200)
+        return h.send_json({"ok": True, "password_set": True}, cookie=h.session_cookie(token))
+    if h.user is None:
+        raise HttpError(401, "Sign in required")
+    h.need_account()
+    if not new:
+        # Removing the password: only for a lone admin on a server that only this computer can reach.
+        if app.auth.count_users() != 1 or not role_at_least(h.user["role"], "admin") or app.network_bound:
+            raise HttpError(409, "The password can only be removed when it is the only account and the server only listens on this computer")
+        if not app.auth.check_user_password(h.user["id"], str(body.get("current", ""))):
+            raise HttpError(403, "Current password is wrong")
+        app.auth.db._run("DELETE FROM users WHERE id=?", (h.user["id"],))
+        app.auth.audit(h.user, h.client_ip(), "password.removed", h.user["username"], 200)
+        return h.send_json({"ok": True, "password_set": False}, cookie=h.session_cookie("", expire=True))
+    try:
+        app.auth.set_own_password(h.user["id"], str(body.get("current", "")), new, keep_token=h.session_token)
+    except AuthError as exc:
+        raise HttpError(exc.status, str(exc))
+    app.auth.audit(h.user, h.client_ip(), "password.changed", h.user["username"], 200)
+    h.send_json({"ok": True, "password_set": True})
 
 
 # ---------------------------------------------------------------- scanning
-@route("POST", "/api/scan")
+@route("POST", "/api/scan", role="scanner")
 def scan(h):
     body = h.json()
     try:
         s = h.app.scanner.submit(str(body.get("upc", "")), body.get("kind", "movie"))
     except ValueError as exc:
         raise HttpError(400, str(exc))
+    h.audit_target = "upc %s" % s.get("upc", "")
     h.send_json(h.app.public_scan(s), 201)
 
 
 @route("GET", "/api/scans")
 def scans(h):
     statuses = [s for s in h.query.get("status", "").split(",") if s]
-    rows = h.app.db.list_scans(statuses or None, int(h.query.get("limit", 40)))
+    rows = h.app.db.list_scans(statuses or None, _int(h.query.get("limit", 40), "limit"))
     h.send_json({"scans": [h.app.public_scan(r) for r in rows], "counts": h.app.db.scan_counts(),
                  "stats": h.app.db.stats()})
 
 
-@route("POST", "/api/scans/<id>/confirm")
+@route("POST", "/api/scans/<id>/confirm", role="scanner")
 def scan_confirm(h, id):
     body = h.json()
     try:
@@ -350,7 +777,7 @@ def scan_confirm(h, id):
     h.send_json(h.app.public_disc(disc))
 
 
-@route("POST", "/api/scans/<id>/retry")
+@route("POST", "/api/scans/<id>/retry", role="scanner")
 def scan_retry(h, id):
     try:
         h.send_json(h.app.public_scan(h.app.scanner.retry(int(id))))
@@ -358,13 +785,13 @@ def scan_retry(h, id):
         raise HttpError(400, str(exc))
 
 
-@route("POST", "/api/scans/<id>/dismiss")
+@route("POST", "/api/scans/<id>/dismiss", role="scanner")
 def scan_dismiss(h, id):
     h.app.scanner.dismiss(int(id))
     h.send_json({"ok": True})
 
 
-@route("GET", "/api/search")
+@route("GET", "/api/search", role="scanner")
 def search(h):
     q, kind = h.query.get("query", "").strip(), "tv" if h.query.get("kind") == "tv" else "movie"
     if not q:
@@ -382,7 +809,7 @@ def search(h):
 
 # ---------------------------------------------------------------- library
 def _disc(h, disc_id):
-    d = h.app.db.get_disc(int(disc_id))
+    d = h.app.db.get_disc(_int(disc_id, "disc"))
     if not d:
         raise HttpError(404, "No such disc")
     return d
@@ -391,8 +818,8 @@ def _disc(h, disc_id):
 @route("GET", "/api/discs")
 def list_discs(h):
     q = h.query
-    per = max(1, min(int(q.get("per", 50)), 200))
-    page = max(1, int(q.get("page", 1)))
+    per = max(1, min(_int(q.get("per", 50), "page size"), 200))
+    page = max(1, _int(q.get("page", 1), "page"))
     rows, total = h.app.db.list_discs(q.get("q", ""), q.get("kind", ""), q.get("flag", ""), q.get("sort", "created_at"),
                                       q.get("order", "desc"), per, (page - 1) * per)
     h.send_json({"discs": [h.app.public_disc(r) for r in rows], "total": total, "page": page, "per": per,
@@ -417,34 +844,37 @@ def prices_status(h):
     h.send_json(h.app.prices.status())
 
 
-@route("POST", "/api/prices/refresh")
+@route("POST", "/api/prices/refresh", role="scanner")
 def prices_refresh(h):
     body = h.json()
     try:
         if body.get("disc_id") is not None:
-            _disc(h, body["disc_id"])
-            h.app.prices.refresh(int(body["disc_id"]), (str(body.get("query") or "")[:120]) or None)
-            return get_disc(h, body["disc_id"])
+            d = _disc(h, body["disc_id"])
+            h.app.prices.refresh(d["id"], (str(body.get("query") or "")[:120]) or None)
+            return get_disc(h, d["id"])
+        if not role_at_least(h.user["role"], "operator"):
+            raise HttpError(403, "Looking up every price needs the operator role")
         h.send_json(h.app.prices.start(bool(body.get("force"))))
     except (SourceError, ValueError) as exc:
         raise HttpError(400, str(exc))
 
 
-@route("POST", "/api/prices/cancel")
+@route("POST", "/api/prices/cancel", role="scanner")
 def prices_cancel(h):
     h.send_json({"ok": True, "running": h.app.prices.cancel()})
 
 
-@route("POST", "/api/discs")
+@route("POST", "/api/discs", role="scanner")
 def add_disc(h):
     try:
         d = h.app.db.add_disc(h.json())
     except (ValueError, DuplicateError) as exc:
         raise HttpError(400, str(exc))
+    h.audit_target = "disc %d" % d["id"]
     h.send_json(h.app.public_disc(d), 201)
 
 
-@route("PUT", "/api/discs/<id>")
+@route("PUT", "/api/discs/<id>", role="scanner")
 def update_disc(h, id):
     _disc(h, id)
     try:
@@ -454,14 +884,14 @@ def update_disc(h, id):
     h.send_json(h.app.public_disc(d))
 
 
-@route("POST", "/api/discs/<id>/rematch")
+@route("POST", "/api/discs/<id>/rematch", role="scanner")
 def rematch(h, id):
     disc = _disc(h, id)
     tmdb_id = h.json().get("tmdb_id")
     if not tmdb_id:
         raise HttpError(400, "Pick a title to match")
     try:
-        meta = h.app.tmdb().details(tmdb_id, disc["kind"])
+        meta = h.app.tmdb().details(_int(tmdb_id, "TMDB id"), disc["kind"])
         d = h.app.db.update_disc(disc["id"], meta)
     except SourceError as exc:
         raise HttpError(502, str(exc))
@@ -470,8 +900,9 @@ def rematch(h, id):
 
 @route("DELETE", "/api/discs/<id>")
 def delete_disc(h, id):
-    _disc(h, id)
-    h.app.db.delete_discs([id])
+    d = _disc(h, id)
+    h.audit_detail = d["title"]
+    h.app.db.delete_discs([d["id"]])
     h.send_json({"ok": True})
 
 
@@ -487,11 +918,13 @@ def export_one(h, id):
 @route("POST", "/api/discs/bulk")
 def bulk(h):
     body = h.json()
-    ids = [int(i) for i in body.get("ids", [])]
+    ids = _intlist(body.get("ids", []))
+    h.audit_detail = "%s %d discs" % (body.get("action"), len(ids))
     if body.get("action") == "delete":
         h.send_json({"deleted": h.app.db.delete_discs(ids)})
     elif body.get("action") == "export":
-        h.send_json(_export_many(h, [h.app.db.get_disc(i) for i in ids if h.app.db.get_disc(i)], bool(body.get("overwrite"))))
+        discs = [d for d in (h.app.db.get_disc(i) for i in ids) if d]
+        h.send_json(_export_many(h, discs, bool(body.get("overwrite"))))
     else:
         raise HttpError(400, "Unknown action")
 
@@ -546,7 +979,7 @@ def poster(h, name):
         raise HttpError(404, "No poster")
     with open(path, "rb") as fh:
         h.send_bytes(fh.read(), mimetypes.guess_type(path)[0] or "image/jpeg",
-                     {"Cache-Control": "public, max-age=31536000, immutable"})
+                     {"Cache-Control": "private, max-age=31536000, immutable"})
 
 
 # ---------------------------------------------------------------- import / export / backups
@@ -561,69 +994,204 @@ def csv_export(h):
 def csv_import(h):
     try:
         text = h.body().decode("utf-8-sig")
-        h.send_json(import_csv(h.app.db, text))
+        res = import_csv(h.app.db, text)
     except (ValueError, UnicodeDecodeError) as exc:
         raise HttpError(400, str(exc))
+    h.audit_detail = json.dumps(res)[:300] if isinstance(res, dict) else ""
+    h.send_json(res)
 
 
-@route("GET", "/api/backups")
+@route("GET", "/api/backups", role="operator")
 def backups(h):
-    h.send_json({"backups": h.app.backups.list()})
+    h.send_json({"backups": h.app.backups.list(), "offsite": h.app.offsite.status()})
 
 
 @route("POST", "/api/backups")
 def backup_now(h):
-    h.send_json(h.app.backups.create("manual"), 201)
-
-
-@route("POST", "/api/backups/restore")
-def backup_restore(h):
     try:
-        h.app.backups.restore(str(h.json().get("name", "")))
+        h.send_json(h.app.backups.create("manual"), 201)
+    except BackupError as exc:
+        raise HttpError(500, str(exc))
+
+
+@route("POST", "/api/backups/verify")
+def backup_verify(h):
+    try:
+        h.send_json(h.app.backups.verify(str(h.json().get("name", ""))))
+    except BackupError as exc:
+        raise HttpError(404, str(exc))
+
+
+@route("POST", "/api/backups/restore", role="admin")
+def backup_restore(h):
+    name = str(h.json().get("name", ""))
+    h.require_recent_auth()
+    h.audit_target = name
+    try:
+        h.app.backups.restore(name)
     except BackupError as exc:
         raise HttpError(400, str(exc))
     h.send_json({"ok": True, "stats": h.app.db.stats()})
 
 
-@route("GET", "/api/backups/<name>")
+@route("GET", "/api/backups/<name>", role="admin")
 def backup_download(h, name):
     try:
         path = h.app.backups.path_for(name)
     except BackupError as exc:
         raise HttpError(404, str(exc))
+    h.app.auth.audit(h.user, h.client_ip(), "backup.download", name, 200)
     with open(path, "rb") as fh:
         h.send_bytes(fh.read(), "application/octet-stream", {"Content-Disposition": 'attachment; filename="%s"' % name})
 
 
 # ---------------------------------------------------------------- server plumbing
-def make_handler(app, allowed_hosts=None):
+def _networks(text):
+    nets = []
+    for item in (text or "").split(","):
+        item = item.strip()
+        if item:
+            try:
+                nets.append(ipaddress.ip_network(item, strict=False))
+            except ValueError:
+                log.warning("ignoring invalid UPC_TRUSTED_PROXIES entry %r", item)
+    return nets
+
+
+def _in(nets, ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets)
+
+
+def _is_ip(host):
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+        return True
+    except ValueError:
+        return False
+
+
+def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
+    trusted = trusted or []
+    hn = socket.gethostname().lower()
+    own_names = {n for n in (hn, hn + ".local", hn + ".lan", socket.getfqdn().lower()) if n}
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        server_version = "UPCtoMeta/" + __version__
+        server_version = "Shelf2Server/" + __version__
+        timeout = int(os.environ.get("UPC_SOCKET_TIMEOUT", "30"))
+        request_id, status_sent, user, via_token, session_token, session = "-", 0, None, False, "", None
 
         def log_message(self, fmt, *args):
-            log.info("%s %s", self.address_string(), fmt % args)
+            log.debug("%s %s", self.address_string(), fmt % args)
+
+        def log_request(self, code="-", size="-"):
+            pass   # one structured access line per request is written in _dispatch
 
         @property
         def app(self):
             return app
 
-        # request helpers
+        # -- who is asking ----------------------------------------------------
+        def client_ip(self):
+            peer = self.client_address[0]
+            if trusted and _in(trusted, peer):
+                hops = [x.strip() for x in (self.headers.get("X-Forwarded-For") or "").split(",") if x.strip()]
+                for ip in reversed(hops):
+                    if not _in(trusted, ip):
+                        return ip
+            return peer
+
+        def is_https(self):
+            if os.environ.get("UPC_COOKIE_SECURE") == "1":
+                return True
+            return bool(trusted and _in(trusted, self.client_address[0]) and
+                        (self.headers.get("X-Forwarded-Proto") or "").lower() == "https")
+
+        def secure_attr(self):
+            return "; Secure" if self.is_https() else ""
+
+        def base_url(self):
+            return "%s://%s" % ("https" if self.is_https() else "http", self.headers.get("Host") or "localhost")
+
         def cookie(self, name):
-            c = SimpleCookie(self.headers.get("Cookie", ""))
+            try:
+                c = SimpleCookie(self.headers.get("Cookie", ""))
+            except Exception:
+                return ""
             return c[name].value if name in c else ""
 
+        def _identify(self):
+            authz = self.headers.get("Authorization") or ""
+            if authz.lower().startswith("bearer "):
+                u, _ = app.auth.resolve_token(authz[7:].strip())
+                if u:
+                    self.user, self.via_token = u, True
+                    return
+                raise HttpError(401, "That API token is not valid")
+            if not app.auth.enabled:
+                self.user = dict(LOCAL_USER)
+                return
+            token = self.cookie("session")
+            u, s = app.auth.resolve_session(token, app.config.get("session_idle_hours"))
+            if u:
+                self.user, self.session, self.session_token = u, s, token
+
         def authenticated(self):
-            return app.auth.valid(self.cookie("session"))
+            return self.user is not None
+
+        def public_me(self):
+            if not self.user:
+                return None
+            if self.user.get("id"):
+                me = app.auth.public_user(self.user)
+                me["role"] = self.user["role"]
+            else:
+                me = {"id": 0, "username": "local", "display_name": "This computer", "role": "admin", "source": "local", "mfa": False}
+            me["via_token"] = self.via_token
+            return me
+
+        def need_account(self, local=False):
+            if not self.user or not self.user.get("id"):
+                raise HttpError(409, "Set a password first: this server has no accounts yet")
+            if local and self.user.get("source") != "local":
+                raise HttpError(409, "Your sign-in is managed by your SSO provider")
+
+        def require_recent_auth(self):
+            """Changing which programs run, folders, accounts, or restoring a backup needs a fresh sign-in."""
+            if not app.auth.enabled or not self.user or not self.user.get("id") or self.via_token:
+                return
+            if self.session and time.time() - self.session["auth_at"] < REAUTH_WINDOW:
+                return
+            pw = self.headers.get("X-Reauth-Password") or ""
+            if pw and app.auth.check_user_password(self.user["id"], pw):
+                app.auth.mark_reauth(self.session_token)
+                return
+            if pw:
+                time.sleep(0.5)
+                raise HttpError(403, "Password is wrong", reauth=True)
+            raise HttpError(403, "Confirm your password to make this change", reauth=True)
 
         def session_cookie(self, token, expire=False):
-            return "session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d" % (token, 0 if expire else 14 * 86400)
+            return "session=%s; HttpOnly; SameSite=Strict; Path=/; Max-Age=%d%s" % (token, 0 if expire else 14 * 86400, self.secure_attr())
 
         def body(self):
-            n = int(self.headers.get("Content-Length") or 0)
+            if getattr(self, "_body", None) is not None:
+                return self._body
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise HttpError(400, "Bad Content-Length")
+            if n < 0:
+                raise HttpError(400, "Bad Content-Length")
             if n > MAX_BODY:
+                self.close_connection = True
                 raise HttpError(413, "That file is too large")
-            return self.rfile.read(n) if n else b""
+            self._body = self.rfile.read(n) if n else b""
+            return self._body
 
         def json(self):
             raw = self.body()
@@ -631,24 +1199,29 @@ def make_handler(app, allowed_hosts=None):
                 return {}
             try:
                 data = json.loads(raw.decode("utf-8"))
-            except ValueError:
+            except (ValueError, UnicodeDecodeError):
                 raise HttpError(400, "Malformed JSON")
             if not isinstance(data, dict):
                 raise HttpError(400, "Expected a JSON object")
             return data
 
-        # response helpers
+        # -- responses --------------------------------------------------------
         def _headers(self, extra=None):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Request-ID", self.request_id)
             self.send_header("Content-Security-Policy",
                              "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
                              "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-            for k, v in (extra or {}).items():
+            if self.is_https():
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            items = extra.items() if isinstance(extra, dict) else (extra or [])
+            for k, v in items:
                 self.send_header(k, v)
 
         def send_bytes(self, data, ctype, extra=None, status=200):
+            self.status_sent = status
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
@@ -658,10 +1231,27 @@ def make_handler(app, allowed_hosts=None):
                 self.wfile.write(data)
 
         def send_json(self, obj, status=200, cookie=None):
-            extra = {"Cache-Control": "no-store"}
-            if cookie:
-                extra["Set-Cookie"] = cookie
+            extra = [("Cache-Control", "no-store")]
+            for c in ([cookie] if isinstance(cookie, str) else (cookie or [])):
+                extra.append(("Set-Cookie", c))
             self.send_bytes(json.dumps(obj).encode("utf-8"), "application/json", extra, status)
+
+        def redirect(self, url, cookies=()):
+            self.status_sent = 302
+            self.send_response(302)
+            self.send_header("Location", url)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self._headers([("Set-Cookie", c) for c in cookies])
+            self.end_headers()
+
+        def send_html_redirect(self, to, cookies=(), status=200, message=""):
+            def esc(s):
+                return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+            html = ('<!DOCTYPE html><meta charset="utf-8"><meta http-equiv="refresh" content="%d;url=%s"><title>Shelf2Server</title>'
+                    '<p>%s</p><p><a href="%s">Continue</a></p>') % (5 if message else 0, esc(to), esc(message or "Signing you in\u2026"), esc(to))
+            self.send_bytes(html.encode("utf-8"), "text/html; charset=utf-8",
+                            [("Cache-Control", "no-store")] + [("Set-Cookie", c) for c in cookies], status)
 
         def send_static(self, path):
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
@@ -673,13 +1263,30 @@ def make_handler(app, allowed_hosts=None):
                 ctype = "application/manifest+json"
             self.send_bytes(target.read_bytes(), ctype, {"Cache-Control": "no-cache"})
 
-        # dispatch
+        # -- dispatch ----------------------------------------------------------
+        def _host_ok(self):
+            raw = (self.headers.get("Host") or "").strip().lower()
+            host = raw if raw.endswith("]") or raw.count(":") > 1 else raw.rsplit(":", 1)[0]
+            if host in LOOPBACK_NAMES:
+                return True
+            if allowed_hosts:
+                return host in allowed_hosts
+            if loopback:
+                return False
+            # On the network: IP addresses and this machine's own names are fine (DNS rebinding needs a domain name).
+            # Other names are refused while there are no accounts, because then nothing else protects the app.
+            return _is_ip(host) or host in own_names or app.auth.enabled
+
         def _dispatch(self, method):
+            rid = (self.headers.get("X-Request-ID") or "")[:64]
+            self.request_id = rid if re.match(r"^[\w.-]+$", rid) else uuid.uuid4().hex[:16]
+            self.status_sent, self.audit_target, self.audit_detail = 0, "", ""
+            self.user, self.via_token, self.session_token, self.session = None, False, "", None
+            self._body = None
+            started, route_name, audited, path = time.time(), "static", False, ""
             try:
-                if allowed_hosts is not None:
-                    host = (self.headers.get("Host") or "").rsplit(":", 1)[0] if not (self.headers.get("Host") or "").endswith("]") else (self.headers.get("Host") or "")
-                    if host.lower() not in allowed_hosts:
-                        raise HttpError(403, "Unexpected Host header")
+                if not self._host_ok():
+                    raise HttpError(403, "Unexpected Host header. Add this name to UPC_ALLOWED_HOSTS.")
                 parsed = urlparse(self.path)
                 path = unquote(parsed.path)
                 self.query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
@@ -687,22 +1294,45 @@ def make_handler(app, allowed_hosts=None):
                     ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                     if ctype not in ("application/json", "text/csv"):
                         raise HttpError(415, "Send application/json")
-                for m, rx, fn, public in ROUTES:
+                self._identify()
+                app.ctx.user = self.user
+                for m, rx, fn, public, need, audit_it, pattern in ROUTES:
                     hit = rx.match(path)
                     if hit and (m == method or (method == "HEAD" and m == "GET")):
-                        if not public and not self.authenticated():
-                            raise HttpError(401, "Sign in required")
+                        route_name, audited = pattern, audit_it
+                        if not public:
+                            if self.user is None:
+                                raise HttpError(401, "Sign in required")
+                            if not role_at_least(self.user["role"], need):
+                                raise HttpError(403, "Your role (%s) cannot do this; it needs %s" % (self.user["role"], need))
+                        if hit.groupdict():
+                            self.audit_target = ",".join("%s=%s" % kv for kv in hit.groupdict().items())
                         return fn(self, **hit.groupdict())
                 if method in ("GET", "HEAD") and not path.startswith("/api/"):
                     return self.send_static(path)
+                route_name = "unmatched"
                 raise HttpError(404, "Not found")
             except HttpError as exc:
-                self.send_json({"error": exc.message}, exc.status)
+                self.send_json(dict({"error": exc.message}, **exc.extra), exc.status)
             except (BrokenPipeError, ConnectionResetError):
-                pass
+                self.close_connection = True
             except Exception:
-                log.exception("Unhandled error for %s %s", method, self.path)
-                self.send_json({"error": "Something went wrong on the server. Details are in the log."}, 500)
+                log.exception("Unhandled error for %s %s (request %s)", method, self.path, self.request_id)
+                self.send_json({"error": "Something went wrong on the server. Details are in the log (request %s)." % self.request_id}, 500)
+            finally:
+                app.ctx.user = None
+                elapsed = time.time() - started
+                status = self.status_sent or 0
+                app.metrics.observe_request(method, route_name, status, elapsed)
+                if audited and self.user is not None:
+                    try:
+                        app.auth.audit(self.user, self.client_ip(), "%s %s" % (method, route_name), self.audit_target, status, self.audit_detail)
+                    except Exception:
+                        log.exception("audit write failed")
+                ip, who = self.client_ip(), (self.user or {}).get("username", "-")
+                access_log.info("%s %s %s %d %.1fms user=%s rid=%s", ip, method, path or self.path, status, elapsed * 1000, who, self.request_id,
+                                extra={"http": {"ip": ip, "method": method, "path": path or self.path, "status": status,
+                                                "ms": round(elapsed * 1000, 1), "user": who, "request_id": self.request_id, "route": route_name}})
 
         def do_GET(self):
             self._dispatch("GET")
@@ -722,9 +1352,39 @@ def make_handler(app, allowed_hosts=None):
     return Handler
 
 
+class Server(ThreadingHTTPServer):
+    """A threading server with a ceiling: past `max_threads` busy connections, new ones get a quick 503."""
+    daemon_threads = True
+    request_queue_size = 64
+
+    def __init__(self, addr, handler, max_threads=64):
+        self._slots = threading.BoundedSemaphore(max_threads)
+        super().__init__(addr, handler)
+
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nRetry-After: 2\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 def make_server(app, host="127.0.0.1", port=8000):
     loopback = host in ("127.0.0.1", "localhost", "::1")
-    allowed = {"localhost", "127.0.0.1", "[::1]", "::1"} if loopback else None
-    srv = ThreadingHTTPServer((host, port), make_handler(app, allowed))
-    srv.daemon_threads = True
-    return srv
+    app.network_bound = not loopback
+    allowed = {h.strip().lower() for h in (os.environ.get("UPC_ALLOWED_HOSTS") or "").split(",") if h.strip()} or None
+    trusted = _networks(os.environ.get("UPC_TRUSTED_PROXIES", ""))
+    return Server((host, port), make_handler(app, loopback, allowed, trusted), int(os.environ.get("UPC_MAX_THREADS", "64")))

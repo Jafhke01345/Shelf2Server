@@ -178,6 +178,20 @@ class JellyfinClient:
             raise SourceError("Jellyfin error (HTTP %d)" % status)
         return self._json(body)
 
+    def refresh_library(self):
+        """Ask Jellyfin to scan its libraries now (POST /Library/Refresh), so a new movie shows up at once."""
+        if not self.key:
+            raise SourceError("Set the Jellyfin API key in Settings first")
+        status = 401
+        for variant in ([self._variant] if self._variant else ["modern", "legacy"]):
+            status, _, _ = self.fetch(self._url("/Library/Refresh"), self._headers(variant), method="POST", data=b"")
+            if status not in (401, 403):
+                self._variant = variant
+                break
+        if status >= 400:
+            raise SourceError("Jellyfin did not start a library scan (HTTP %d)" % status)
+        return True
+
     def ping(self):
         """Raises SourceError with a specific reason; otherwise returns name, version and movie count."""
         info = self._get("/System/Info/Public", auth=False)

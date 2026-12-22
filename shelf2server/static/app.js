@@ -28,17 +28,36 @@ function applyTheme(t) {
 function setMuted(m) { S.muted = m; try { localStorage.setItem('muted', m ? '1' : '0'); } catch (e) {} }
 
 /* ---------- API + feedback ---------- */
-async function api(path, { method = 'GET', body, raw } = {}) {
+async function api(path, { method = 'GET', body, raw, reauth } = {}) {
   const opt = { method, headers: {}, credentials: 'same-origin' };
   if (body !== undefined) { opt.headers['Content-Type'] = raw ? 'text/csv' : 'application/json'; opt.body = raw ? body : JSON.stringify(body); }
   else if (method !== 'GET') opt.headers['Content-Type'] = 'application/json';
+  if (reauth) opt.headers['X-Reauth-Password'] = reauth;
   let r;
   try { r = await fetch(path, opt); } catch (e) { throw new Error('Cannot reach the server. Is it still running?'); }
   const data = (r.headers.get('content-type') || '').includes('json') ? await r.json() : null;
   if (r.status === 401 && path !== '/api/login') { showLogin(); throw new Error('Sign in required'); }
-  if (!r.ok) throw new Error((data && data.error) || 'Request failed (' + r.status + ')');
+  // Sensitive changes (programs, folders, accounts, restore) need the password again after 15 minutes.
+  if (r.status === 403 && data && data.reauth) {
+    const pw = await askPassword(data.error || 'Confirm your password');
+    if (!pw) throw new Error('Not changed: password not confirmed');
+    return api(path, { method, body, raw, reauth: pw });
+  }
+  if (!r.ok) { const e = new Error((data && data.error) || 'Request failed (' + r.status + ')'); e.status = r.status; e.data = data; throw e; }
   return data;
 }
+function askPassword(message) {
+  return new Promise(res => {
+    const d = $('#dlg'), i = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your password' });
+    const done = v => { d.onclose = null; d.close(); res(v); };
+    d.replaceChildren(h('form', { onsubmit: e => { e.preventDefault(); done(i.value); } }, h('p', {}, message), i,
+      h('div', { class: 'row sp' }, h('button', { type: 'button', onclick: () => done('') }, 'Cancel'), h('button', { class: 'primary', type: 'submit' }, 'Confirm'))));
+    d.onclose = () => res('');
+    d.showModal(); i.focus();
+  });
+}
+const isAdmin = () => !S.me || S.me.role === 'admin';
+const roleAtLeast = r => { const R = ['viewer', 'scanner', 'operator', 'admin']; return R.indexOf((S.me || { role: 'admin' }).role) >= R.indexOf(r); };
 function toast(msg, kind = '') {
   const t = h('div', { class: 'toast ' + kind }, msg);
   $('#toasts').append(t);
@@ -105,20 +124,48 @@ const kindWord = k => k === 'sold' ? 'sold' : 'asking';
 const label = d => d.title + (d.year ? ' (' + d.year + ')' : '');
 
 /* ---------- auth + boot ---------- */
-function showLogin() { $('#app').hidden = true; $('#login').hidden = false; $('#pw').focus(); clearTimeout(S.timer); }
+function showLogin() { $('#app').hidden = true; $('#login').hidden = false; ($('#user').value ? $('#pw') : $('#user')).focus(); clearTimeout(S.timer); if (S.es) { S.es.close(); S.es = null; } }
 $('#loginform').addEventListener('submit', async e => {
   e.preventDefault();
-  try { await api('/api/login', { method: 'POST', body: { password: $('#pw').value } }); $('#pw').value = ''; $('#loginerr').textContent = ''; boot(); }
-  catch (err) { $('#loginerr').textContent = err.message; }
+  const body = { username: $('#user').value.trim() || 'admin', password: $('#pw').value };
+  if (!$('#mfarow').hidden) body.code = $('#code').value;
+  try {
+    await api('/api/login', { method: 'POST', body });
+    try { localStorage.setItem('user', body.username); } catch (e2) {}
+    $('#pw').value = ''; $('#code').value = ''; $('#mfarow').hidden = true; $('#loginerr').textContent = ''; boot();
+  } catch (err) {
+    if (err.data && err.data.mfa_required) { $('#mfarow').hidden = false; $('#code').focus(); $('#loginerr').textContent = ''; return; }
+    $('#loginerr').textContent = err.message;
+  }
 });
+try { $('#user').value = localStorage.getItem('user') || ''; } catch (e) {}
 async function boot() {
   const st = await api('/api/state');
+  const sso = $('#sso'); sso.hidden = !(st.oidc && st.oidc.enabled); sso.textContent = (st.oidc && st.oidc.label) || 'Sign in with SSO';
+  S.setupTokenRequired = !!st.setup_token_required;
   if (st.auth_required && !st.authenticated) return showLogin();
+  S.me = st.user || null; S.roles = st.roles || [];
   $('#login').hidden = true; $('#app').hidden = false;
   S.config = st.config; if (!S.config.setup_done && !location.hash) history.replaceState(null, '', '#setup'); S.rip = st.rip || {}; S.prices = st.prices || {}; S.stats = st.stats; S.counts = st.scans; $('#ver').textContent = 'v' + st.version; $('#ver2').textContent = '\u00b7 v' + st.version; setupCoffee(st.donate || []); wireHeader();
-  updateBadge(); updateNav(); route(); poll(); refreshJfPill();
+  updateBadge(); updateNav(); route(); poll(); refreshJfPill(); live();
+  const who = $('#who'); who.hidden = !(S.me && S.me.id); if (S.me) who.textContent = (S.me.display_name || S.me.username) + ' · ' + S.me.role;
+  $('#signout').hidden = !(S.me && S.me.id);
 }
-function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-dash').hidden = !adv(); }
+function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
+$('#signout').addEventListener('click', guard(async () => { await api('/api/logout', { method: 'POST' }); showLogin(); }));
+/* Live updates: the server pushes a small state snapshot whenever something changes; polling stays as a fallback. */
+function live() {
+  if (!window.EventSource || S.es) return;
+  const es = new EventSource('/api/events'); S.es = es;
+  es.addEventListener('state', ev => {
+    let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
+    const changed = JSON.stringify(d.scans) !== JSON.stringify(S.counts) || JSON.stringify(d.stats) !== JSON.stringify(S.stats);
+    S.live = d; S.liveAt = Date.now();
+    if (changed) poll(true);
+    if (d.autorip && d.autorip.last && d.autorip.last !== S.autoripLast) { if (S.autoripLast !== undefined) toast(d.autorip.last); S.autoripLast = d.autorip.last; }
+  });
+  es.onerror = () => { es.close(); S.es = null; setTimeout(live, 10000); };
+}
 function updateBadge() {
   const n = (S.counts.review || 0) + (S.counts.failed || 0);
   const b = $('#badge'); b.textContent = n; b.hidden = !n;
@@ -181,11 +228,12 @@ async function poll(now) {
     renderStats();
   } catch (e) { /* offline or signed out: try again later */ }
   const busy = S.scans.some(s => s.status === 'queued' || s.status === 'working');
-  S.timer = setTimeout(poll, busy ? 1000 : 4000);
+  const streaming = S.es && S.liveAt && Date.now() - S.liveAt < 30000;
+  S.timer = setTimeout(poll, busy ? 1000 : streaming ? 20000 : 4000);
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
   clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
@@ -279,7 +327,7 @@ function pipelineNotice() {
       h('button', { class: 'sm', onclick: () => goLibrary('not_converted') }, 'Show in Library')));
 }
 function mountStats(host, big, withNotice) {
-  const draw = () => host.replaceChildren(statTiles(big), ...(withNotice ? [pipelineNotice()] : []));
+  const draw = () => host.replaceChildren(statTiles(big), ...(withNotice ? [pipelineNotice()] : []).filter(Boolean));
   draw(); S.statHosts.push(draw);
 }
 function renderStats() { S.statHosts = S.statHosts.filter(f => { try { f(); return true; } catch (e) { return false; } }); }
@@ -355,6 +403,7 @@ async function viewRip() {
     jobBox.replaceChildren(...(j ? [h('div', { class: 'row sp' }, h('b', {}, (j.mode === 'convert' ? 'Converting: ' : '') + j.disc_title), ripChip(j.status)),
       h('progress', { class: 'rip', max: 100, value: j.percent, 'aria-label': 'Progress' }),
       h('div', { class: 'small muted' }, j.stage + ' · ' + Math.round(j.percent) + '%' + (j.message && j.status !== 'failed' ? ' · ' + j.message : '')),
+      j.title_reason ? h('div', { class: 'small ' + (j.title_sure ? 'muted' : 'msg bad') }, (j.title_sure ? 'Movie title: ' : 'Check this: ') + j.title_reason) : null,
       j.error ? h('p', { class: 'msg bad' }, j.error) : null,
       j.output ? h('p', { class: 'msg ok mono small' }, j.output) : null,
       j.original ? h('p', { class: 'small muted mono' }, 'Original kept: ' + j.original) : null,
@@ -452,10 +501,12 @@ function viewScan() {
     poll(); input.focus();
   }) }, input, kind, h('button', { class: 'primary', type: 'submit' }, 'Add'), mute);
   const strip = h('div', { class: 'pstrip' });
+  const cam = cameraScanner(code => { input.value = code; form.requestSubmit(); });
   $('#view').append(
     strip,
-    h('div', { class: 'card' }, form, msg,
-      h('p', { class: 'muted small' }, 'Keep this page open and scan disc after disc. Sure matches save themselves; anything uncertain waits in Review.')),
+    h('div', { class: 'card' }, form, msg, cam,
+      h('p', { class: 'muted small' }, 'Keep this page open and scan disc after disc. Sure matches save themselves; anything uncertain waits in Review. No barcode scanner? Use your phone or laptop camera.')),
+    ...[autoripCard()].filter(Boolean),
     h('div', { class: 'card' }, h('div', { class: 'tally', id: 'tally' }), h('ul', { class: 'feed', id: 'feed' })));
   mountStats(strip, false, true); renderFeed(); input.focus();
 }
@@ -961,7 +1012,14 @@ async function viewSettings() {
     h('label', {}, 'How much to show'), modeSel,
     h('p', { class: 'muted small' }, 'Simple hides the extra tabs, buttons and settings you may never use. Nothing is lost: switch to Advanced any time.'),
     h('div', { class: 'row' }, h('button', { onclick: () => { location.hash = '#setup'; } }, 'Check my setup')));
-  view.replaceChildren(
+  const extra = isAdmin() ? newSettingsCards(c, save) : {};
+  const setupCode = S.setupTokenRequired && !c.password_set ? h('input', { placeholder: 'Setup code from the server console' }) : null;
+  if (!isAdmin()) {
+    view.replaceChildren(...[h('h2', {}, 'Settings'), h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'), h('label', {}, 'Theme'), themeSel, h('label', { class: 'row' }, soundBox, ' Play sounds when a scan is saved, needs review or fails')),
+      accountCard(), h('p', { class: 'muted small' }, 'Other settings are managed by an admin.')].filter(Boolean));
+    return;
+  }
+  view.replaceChildren(...[
     h('h2', {}, 'Settings'),
     h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
       h('label', {}, 'Theme'), themeSel,
@@ -972,14 +1030,215 @@ async function viewSettings() {
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
+    S.rip.makemkv ? extra.hands : null, extra.notify,
     ...(adv() ? [tidyCard, priceCard, ripCard, subsSet, audioCard] : []),
     h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
-    h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, c.password_set ? 'A password is set.' : 'No password. Set one before letting other devices on your network use this.'),
-      h('div', { class: 'row' }, c.password_set ? pwCur : null, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: pwNew.value } }); toast('Password updated', 'ok'); viewSettings(); }) }, c.password_set ? 'Change' : 'Set password'),
-        c.password_set ? h('button', { class: 'danger', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { current: pwCur.value, new: '' } }); toast('Password removed', 'ok'); viewSettings(); }) }, 'Remove') : null)),
-    h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.')));
+    extra.offsite,
+    c.password_set ? accountCard() : h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, 'No password. Set one before letting other devices on your network use this. It creates the account \u201cadmin\u201d; add more people under Admin afterwards.'),
+      h('div', { class: 'row' }, setupCode, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { new: pwNew.value, setup_token: setupCode ? setupCode.value : undefined } }); toast('Password set. You are signed in as admin.', 'ok'); boot(); }) }, 'Set password'))),
+    adv() || c.oidc_issuer ? extra.sso : null, adv() ? extra.security : null,
+    h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.'))].filter(Boolean));
   auto.addEventListener('change', () => save({ auto_save: auto.checked }));
   loadBk();
+}
+
+const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
+/* ---------- camera barcode scanning (phones and laptops) ---------- */
+function cameraScanner(onCode) {
+  const box = h('div', { class: 'cam', hidden: true }), note = h('p', { class: 'muted small' });
+  const video = h('video', { playsinline: true, muted: true, class: 'camvideo' });
+  let stream = null, stop = false, last = '', lastAt = 0;
+  const btn = h('button', { type: 'button', onclick: () => (stream ? close() : open()) }, 'Use camera');
+  async function open() {
+    if (!('BarcodeDetector' in window)) { note.textContent = 'This browser cannot read barcodes from the camera. Chrome or Edge on Android, Windows or macOS can; on an iPhone, type the number instead.'; box.hidden = false; return; }
+    if (!window.isSecureContext) { note.textContent = 'Browsers only allow the camera on https:// addresses or on this computer (localhost). Put Shelf2Server behind HTTPS to scan with a phone.'; box.hidden = false; return; }
+    let det;
+    try { det = new window.BarcodeDetector({ formats: ['upc_a', 'upc_e', 'ean_13', 'ean_8'] }); } catch (e) { note.textContent = 'Barcode reading is not available here.'; box.hidden = false; return; }
+    try { stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false }); }
+    catch (e) { note.textContent = 'The camera could not be opened: ' + e.message; box.hidden = false; return; }
+    video.srcObject = stream; await video.play(); box.hidden = false; btn.textContent = 'Stop camera'; stop = false;
+    note.textContent = 'Hold the barcode in front of the camera. Each new barcode is added once.';
+    const tick = async () => {
+      if (stop || !video.isConnected) { close(); return; }
+      try {
+        const codes = await det.detect(video);
+        const c = codes.map(x => x.rawValue.replace(/\D/g, '')).find(v => v.length >= 8 && checkDigitOk(v));
+        if (c && (c !== last || Date.now() - lastAt > 8000)) { last = c; lastAt = Date.now(); onCode(c); }
+      } catch (e) { /* frame not ready */ }
+      setTimeout(tick, 250);
+    };
+    tick();
+  }
+  function close() { stop = true; if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; btn.textContent = 'Use camera'; box.hidden = true; }
+  box.append(video);
+  return h('div', {}, h('div', { class: 'row' }, btn), box, note);
+}
+
+/* ---------- hands-free ripping status on the Scan page ---------- */
+function autoripCard() {
+  if (!S.rip.makemkv) return null;
+  const host = h('div', { class: 'card' });
+  let timer;
+  const draw = async () => {
+    clearTimeout(timer);
+    let a; try { a = await api('/api/autorip'); } catch (e) { return; }
+    if (!host.isConnected && host.parentNode) return;
+    const on = h('input', { type: 'checkbox', disabled: !isAdmin() }); on.checked = a.enabled;
+    on.onchange = guard(async () => { await api('/api/config', { method: 'PUT', body: { autorip: on.checked } }); draw(); });
+    put(host, h('h2', {}, 'Hands-free ripping'),
+      h('label', { class: 'row' }, on, ' Rip automatically when a disc goes in'),
+      h('p', { class: 'muted small' }, a.enabled ? 'Scan the box, put the disc in, and wait for the tray to open. Then the next one. The disc is ripped for the movie you scanned last (or the next one in the queue).' :
+        'Turn this on to skip pressing Process disc: scan the box, insert the disc, and the rest happens by itself.'),
+      a.next ? h('p', {}, h('b', {}, 'Next disc will be: '), label(a.next)) : null,
+      a.waiting ? h('p', { class: 'msg' }, 'A disc is waiting in drive ' + a.waiting.drive + '. Scan its barcode to start.') : null,
+      a.queue.length ? h('details', {}, h('summary', {}, a.queue.length + ' queued'), h('ul', {}, a.queue.map(q => h('li', {}, label(q), ' ',
+        h('button', { class: 'sm', onclick: guard(async () => { await api('/api/autorip/queue', { method: 'POST', body: { remove: q.id } }); draw(); }) }, 'Remove'))))) : null,
+      a.last ? h('p', { class: 'small muted' }, a.last) : null);
+    if (a.enabled) timer = setTimeout(draw, 4000);
+  };
+  draw();
+  return host;
+}
+
+/* ---------- my account: password, two-step sign-in, sessions, API tokens ---------- */
+function accountCard() {
+  const me = S.me;
+  if (!me || !me.id) return null;
+  const host = h('div', { class: 'card' }, h('h2', {}, 'My account'));
+  const body = h('div'); host.append(body);
+  const draw = guard(async () => {
+    const [ses, tok] = await Promise.all([api('/api/me/sessions'), api('/api/tokens')]);
+    const fresh = await api('/api/me'); S.me = Object.assign(S.me, fresh);
+    const local = fresh.source === 'local';
+    const cur = h('input', { type: 'password', placeholder: 'Current password', autocomplete: 'current-password' }), nw = h('input', { type: 'password', placeholder: 'New password (8+ characters)', autocomplete: 'new-password' });
+    const mfaBox = h('div');
+    const mfaSetup = guard(async () => {
+      const r = await api('/api/me/mfa/setup', { method: 'POST' });
+      const code = h('input', { inputmode: 'numeric', placeholder: '6-digit code', autocomplete: 'one-time-code' });
+      put(mfaBox, h('p', { class: 'small' }, 'Add this to an authenticator app (Google Authenticator, 1Password, Aegis, Bitwarden…), then type the code it shows.'),
+        h('p', {}, h('code', { class: 'mono' }, r.secret)), h('p', { class: 'small muted' }, h('a', { href: r.uri }, 'Open in authenticator app')),
+        h('div', { class: 'row' }, code, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/me/mfa/enable', { method: 'POST', body: { code: code.value } }); toast('Two-step sign-in is on', 'ok'); draw(); }) }, 'Turn on')));
+    });
+    const mfaOff = guard(async () => { const pw = await askPassword('Your password, to turn two-step sign-in off'); if (!pw) return; await api('/api/me/mfa/disable', { method: 'POST', body: { password: pw } }); toast('Two-step sign-in is off', 'ok'); draw(); });
+    const tName = h('input', { placeholder: 'Token name, e.g. home-assistant' }), tRole = h('select', {}, S.roles.filter(r => roleAtLeast(r)).map(r => h('option', { value: r }, r))), tDays = h('input', { type: 'number', min: 0, placeholder: 'Days (blank = never expires)' });
+    tRole.value = 'scanner';
+    const tokOut = h('div');
+    put(body, 
+      h('p', { class: 'small muted' }, 'Signed in as ', h('b', {}, fresh.username), ' (' + fresh.role + (local ? '' : ', single sign-on') + ').'),
+      local ? h('div', {}, h('h3', {}, 'Password'), h('div', { class: 'row' }, cur, nw, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/me/password', { method: 'POST', body: { current: cur.value, new: nw.value } }); toast('Password changed. Other devices were signed out.', 'ok'); draw(); }) }, 'Change'))) : null,
+      local ? h('div', {}, h('h3', {}, 'Two-step sign-in'), h('p', { class: 'small muted' }, fresh.mfa ? 'On: signing in needs a code from your authenticator app.' : 'Off. Turn it on so a stolen password is not enough.'),
+        h('div', { class: 'row' }, fresh.mfa ? h('button', { class: 'danger', onclick: mfaOff }, 'Turn off') : h('button', { onclick: mfaSetup }, 'Set up')), mfaBox) : null,
+      h('h3', {}, 'Where you are signed in'),
+      h('table', {}, h('tbody', {}, ses.sessions.map(s => h('tr', {}, h('td', { class: 'small' }, s.user_agent.slice(0, 60) || 'Unknown browser', s.current ? h('span', { class: 'chip ok' }, 'this one') : null), h('td', { class: 'small muted' }, s.ip), h('td', { class: 'small muted' }, new Date(s.last_seen_at * 1000).toLocaleString()),
+        h('td', {}, s.current ? null : h('button', { class: 'sm', onclick: guard(async () => { await api('/api/me/sessions/revoke', { method: 'POST', body: { id: s.id } }); draw(); }) }, 'Sign out')))))),
+      h('div', { class: 'row' }, h('button', { onclick: guard(async () => { const r = await api('/api/me/sessions/revoke', { method: 'POST', body: { all: true } }); toast('Signed out ' + r.revoked + ' other sessions', 'ok'); draw(); }) }, 'Sign out everywhere else'),
+        h('a', { href: '/api/me/export', download: 'shelf2server-my-data.json' }, 'Download my data')),
+      h('h3', {}, 'API tokens'),
+      h('p', { class: 'small muted' }, 'For scripts and home automation: send ', h('code', {}, 'Authorization: Bearer <token>'), '. A token never has more rights than you.'),
+      h('div', { class: 'row' }, tName, tRole, tDays, h('button', { onclick: guard(async () => {
+        const r = await api('/api/tokens', { method: 'POST', body: { name: tName.value, role: tRole.value, days: Number(tDays.value) || null } });
+        put(tokOut, h('p', { class: 'msg ok' }, r.note), h('code', { class: 'mono' }, r.token)); tName.value = '';
+        const list = await api('/api/tokens'); renderTok(list.tokens);
+      }) }, 'Create token')), tokOut, h('div', { id: 'toklist' }));
+    const renderTok = list => { const el = $('#toklist', body); if (el) put(el, h('table', {}, h('tbody', {}, list.length ? list.map(t => h('tr', {}, h('td', {}, t.name), h('td', { class: 'mono small' }, t.prefix + '…'), h('td', { class: 'small' }, t.role), h('td', { class: 'small muted' }, t.last_used_at ? 'used ' + when(t.last_used_at) : 'never used'),
+      h('td', {}, h('button', { class: 'sm danger', onclick: guard(async () => { await api('/api/tokens/' + t.id, { method: 'DELETE' }); draw(); }) }, 'Revoke')))) : [h('tr', {}, h('td', { class: 'muted' }, 'No tokens.'))]))); };
+    renderTok(tok.tokens);
+  });
+  draw();
+  return host;
+}
+
+/* ---------- ADMIN: users, audit log, job history ---------- */
+async function viewAdmin(tab) {
+  if (!isAdmin()) { location.hash = '#scan'; return; }
+  tab = tab || 'users';
+  const tabs = h('div', { class: 'row' }, [['users', 'Users'], ['audit', 'Audit log'], ['jobs', 'Job history'], ['tokens', 'All API tokens']].map(([k, t]) =>
+    h('a', { href: '#admin/' + k, class: 'tab' + (k === tab ? ' on' : '') }, t)));
+  const box = h('div', { class: 'card' });
+  $('#view').append(h('h2', {}, 'Administration'), tabs, box);
+  if (tab === 'users') {
+    const d = await api('/api/users');
+    const un = h('input', { placeholder: 'Username' }), pw = h('input', { type: 'password', placeholder: 'Password (8+ characters)', autocomplete: 'new-password' }), dn = h('input', { placeholder: 'Display name (optional)' });
+    const rl = h('select', {}, d.roles.map(r => h('option', { value: r }, r))); rl.value = 'scanner';
+    const roleSel = u => { const s = h('select', { 'aria-label': 'Role for ' + u.username, disabled: S.me && u.id === S.me.id }, d.roles.map(r => h('option', { value: r }, r))); s.value = u.role;
+      s.onchange = guard(async () => { await api('/api/users/' + u.id, { method: 'PUT', body: { role: s.value } }); toast(u.username + ' is now ' + s.value, 'ok'); }); return s; };
+    put(box, 
+      h('p', { class: 'muted small' }, 'Viewer: look only. Scanner: scan, review and edit discs. Operator: also rip, convert, export, clean folders and make backups. Admin: also settings, users, audit log and restores. Changing someone\u2019s role or password signs them out.'),
+      h('table', {}, h('thead', {}, h('tr', {}, ['User', 'Role', 'Sign-in', 'Last sign-in', ''].map(x => h('th', {}, x)))),
+        h('tbody', {}, d.users.map(u => h('tr', {}, h('td', {}, h('b', {}, u.username), u.display_name ? h('div', { class: 'small muted' }, u.display_name) : null), h('td', {}, roleSel(u)),
+          h('td', { class: 'small' }, (u.source === 'oidc' ? 'SSO' : 'Password') + (u.mfa ? ' + 2-step' : '') + (u.disabled ? ' (disabled)' : '')), h('td', { class: 'small muted' }, when(u.last_login_at)),
+          h('td', { class: 'acts' }, S.me && u.id === S.me.id ? h('span', { class: 'small muted' }, 'you') : [
+            h('button', { class: 'sm', onclick: guard(async () => { await api('/api/users/' + u.id, { method: 'PUT', body: { disabled: !u.disabled } }); viewAdminRe('users'); }) }, u.disabled ? 'Enable' : 'Disable'), ' ',
+            u.source === 'local' ? h('button', { class: 'sm', onclick: guard(async () => { const np = await askPassword('New password for ' + u.username); if (!np) return; await api('/api/users/' + u.id, { method: 'PUT', body: { password: np } }); toast('Password reset', 'ok'); }) }, 'Reset password') : null, ' ',
+            u.mfa ? h('button', { class: 'sm', onclick: guard(async () => { await api('/api/users/' + u.id, { method: 'PUT', body: { reset_mfa: true } }); viewAdminRe('users'); }) }, 'Reset 2-step') : null, ' ',
+            h('button', { class: 'sm danger', onclick: guard(async () => { if (!await ask('Delete the account ' + u.username + '?', 'Delete', true)) return; await api('/api/users/' + u.id, { method: 'DELETE' }); viewAdminRe('users'); }) }, 'Delete')]))))),
+      h('h3', {}, 'Add a person'), h('div', { class: 'row' }, un, dn, pw, rl, h('button', { class: 'primary', onclick: guard(async () => {
+        await api('/api/users', { method: 'POST', body: { username: un.value, display_name: dn.value, password: pw.value, role: rl.value } }); toast('Account created', 'ok'); viewAdminRe('users'); }) }, 'Add')));
+  } else if (tab === 'audit') {
+    const q = h('input', { placeholder: 'Search actions, targets, people', class: 'grow' }), out = h('div');
+    const load = guard(async () => {
+      const d = await api('/api/audit?' + new URLSearchParams({ q: q.value, limit: 200 }));
+      put(out, h('p', { class: 'small muted' }, d.total + ' entries'), h('div', { class: 'tablewrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Who', 'From', 'What', 'Target', 'Result', 'Detail'].map(x => h('th', {}, x)))),
+        h('tbody', {}, d.entries.map(e => h('tr', {}, h('td', { class: 'small' }, new Date(e.ts).toLocaleString()), h('td', {}, e.username), h('td', { class: 'small muted' }, e.ip), h('td', { class: 'mono small' }, e.action), h('td', { class: 'small' }, e.target),
+          h('td', {}, h('span', { class: 'chip ' + (e.status < 400 ? 'ok' : 'failed') }, String(e.status))), h('td', { class: 'small muted' }, e.detail)))))));
+    });
+    q.oninput = () => { clearTimeout(S.auditT); S.auditT = setTimeout(load, 300); };
+    put(box, h('div', { class: 'row' }, q, h('a', { href: '/api/audit.csv', download: 'audit.csv' }, 'Download CSV')), out); load();
+  } else if (tab === 'jobs') {
+    const d = await api('/api/jobs?limit=200');
+    put(box, h('div', { class: 'tablewrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['Finished', 'Kind', 'Movie', 'Result', 'By', 'Note'].map(x => h('th', {}, x)))),
+      h('tbody', {}, d.jobs.length ? d.jobs.map(j => h('tr', {}, h('td', { class: 'small' }, j.finished_at ? new Date(j.finished_at).toLocaleString() : ''), h('td', {}, j.kind), h('td', {}, j.title), h('td', {}, ripChip(j.status)), h('td', { class: 'small' }, j.started_by), h('td', { class: 'small muted' }, j.message))) :
+        [h('tr', {}, h('td', { class: 'muted' }, 'No finished jobs yet.'))]))));
+  } else {
+    const d = await api('/api/tokens?all=1');
+    put(box, h('table', {}, h('tbody', {}, d.tokens.length ? d.tokens.map(t => h('tr', {}, h('td', {}, t.username), h('td', {}, t.name), h('td', { class: 'mono small' }, t.prefix + '…'), h('td', {}, t.role), h('td', { class: 'small muted' }, t.last_used_at ? when(t.last_used_at) : 'never'),
+      h('td', {}, h('button', { class: 'sm danger', onclick: guard(async () => { await api('/api/tokens/' + t.id, { method: 'DELETE' }); viewAdminRe('tokens'); }) }, 'Revoke')))) : [h('tr', {}, h('td', { class: 'muted' }, 'No API tokens.'))])));
+  }
+}
+function viewAdminRe(tab) { $('#view').replaceChildren(); viewAdmin(tab); }
+
+/* ---------- settings cards for the new features ---------- */
+function newSettingsCards(c, save) {
+  const chk = (key, label) => { const i = h('input', { type: 'checkbox' }); i.checked = !!c[key]; i.dataset.key = key; return [i, h('label', { class: 'row' }, i, ' ' + label)]; };
+  const txt = (key, ph, type) => { const i = h('input', { value: c[key] == null ? '' : c[key], placeholder: ph || '', type: type || 'text', disabled: c[key + '_env'] }); i.dataset.key = key; return i; };
+  const sec = (key, ph) => { const i = h('input', { type: 'password', autocomplete: 'off', placeholder: c[key + '_set'] ? c[key + '_hint'] + ' (saved, leave blank to keep)' : (ph || 'Not set'), disabled: c[key + '_env'] }); i.dataset.key = key; return i; };
+  const collect = els => { const ch = {}; els.forEach(i => { if (i.disabled) return; ch[i.dataset.key] = i.type === 'checkbox' ? i.checked : i.type === 'number' ? Number(i.value) || 0 : i.value; }); return ch; };
+  const test = target => { const out = h('p', { class: 'msg', role: 'status' }); return [h('button', { onclick: guard(async () => { out.textContent = 'Testing…'; out.className = 'msg'; const r = await api('/api/config/test', { method: 'POST', body: { target } }); out.textContent = r.message; out.className = 'msg ' + (r.ok ? 'ok' : 'bad'); }) }, 'Test'), out]; };
+  const card = (title, intro, rows, els, testTarget) => { const t = testTarget ? test(testTarget) : [null, null];
+    return h('div', { class: 'card' }, h('h2', {}, title), intro ? h('p', { class: 'muted small' }, intro) : null, ...rows,
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => save(collect(els)) }, 'Save'), t[0]), t[1]); };
+
+  const [ar, arL] = chk('autorip', 'Rip automatically when a disc goes in (for the movie scanned last, or the next in the queue)');
+  const [ej, ejL] = chk('rip_auto_eject', 'Open the tray when a rip is finished');
+  const [jr, jrL] = chk('jellyfin_auto_refresh', 'Tell Jellyfin to scan its library when a movie lands, so it shows up right away');
+  const [st, stL] = chk('rip_strict_title', 'Stop and ask when it is not sure which title is the movie (instead of using the best guess)');
+  const win = txt('autorip_window_minutes', '30', 'number');
+  const hands = card('Hands-free ripping', 'The easiest way through a shelf: scan the box, put the disc in, take it out when the tray opens. The main movie is chosen by matching the TMDB runtime, which avoids the fake titles some discs carry.',
+    [arL, ejL, jrL, stL, h('label', {}, 'A scan counts as \u201cthe disc in your hand\u201d for this many minutes'), win], [ar, ej, jr, st, win]);
+
+  const nu = sec('notify_url', 'https://ntfy.sh/my-shelf or a Discord/Slack webhook'), ne = txt('notify_events', 'rip_done,rip_failed,review,backup_failed,insert');
+  const notify = card('Notifications', 'Get a message on your phone when a disc is done (\u201cinsert the next one\u201d), needs review, or something fails. Works with ntfy, Discord, Slack, Gotify or any JSON webhook.',
+    [h('label', {}, 'Address'), nu, h('label', {}, 'Events (comma separated: rip_done, rip_failed, review, insert, backup_failed)'), ne], [nu, ne], 'notify');
+
+  const se = txt('backup_s3_endpoint', 'https://s3.us-east-1.amazonaws.com'), sb = txt('backup_s3_bucket', 'my-bucket'), sr = txt('backup_s3_region', 'us-east-1'), sp = txt('backup_s3_prefix', 'shelf2server/');
+  const sa = sec('backup_s3_access_key'), ss = sec('backup_s3_secret_key'); const [sse, sseL] = chk('backup_s3_sse', 'Ask the store to encrypt backups at rest');
+  const off = c.offsite || {};
+  const offsite = card('Off-site backups', 'Every backup is also copied to an S3-compatible store (AWS S3, Backblaze B2, Wasabi, MinIO, Cloudflare R2) so a dead disk does not take your catalog with it.',
+    [h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Endpoint'), se), h('div', {}, h('label', {}, 'Bucket'), sb), h('div', {}, h('label', {}, 'Region'), sr), h('div', {}, h('label', {}, 'Folder (prefix)'), sp),
+      h('div', {}, h('label', {}, 'Access key'), sa), h('div', {}, h('label', {}, 'Secret key'), ss)), sseL,
+      off.state && off.state !== 'off' ? h('p', { class: 'small ' + (off.state === 'ok' ? 'msg ok' : 'msg bad') }, 'Last copy: ' + off.name + ' \u2014 ' + off.message) : null], [se, sb, sr, sp, sa, ss, sse], 'offsite');
+
+  const oi = txt('oidc_issuer', 'https://auth.example.com/application/o/shelf2server/'), oc = txt('oidc_client_id'), os_ = sec('oidc_client_secret'), orr = txt('oidc_redirect_url', location.origin + '/api/oidc/callback');
+  const om = txt('oidc_role_map', 'media-admins=admin, media-ops=operator, family=scanner'), od = txt('oidc_default_role', 'viewer (blank = refuse people in no listed group)'), ol = txt('oidc_label', 'Sign in with SSO');
+  const sso = card('Single sign-on (OpenID Connect)', 'Optional. Sign in with Authentik, Keycloak, Authelia, Pocket ID, Microsoft Entra ID, Google or Okta. Roles follow the groups in the sign-in token at every sign-in. Register ' + location.origin + '/api/oidc/callback as the redirect address.',
+    [h('label', {}, 'Issuer'), oi, h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Client ID'), oc), h('div', {}, h('label', {}, 'Client secret'), os_)), h('label', {}, 'Redirect address (blank = automatic)'), orr,
+      h('label', {}, 'Groups to roles'), om, h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Role for everyone else'), od), h('div', {}, h('label', {}, 'Button label'), ol))], [oi, oc, os_, orr, om, od, ol], 'oidc');
+
+  const idle = txt('session_idle_hours', '0', 'number'), ak = txt('audit_keep_days', '365', 'number'), sk = txt('scan_keep_days', '0', 'number'), jk = txt('job_keep_days', '365', 'number');
+  const sec2 = card('Security and data retention', (c.paths_locked ? 'Program paths and folders are locked on this server (UPC_LOCK_PATHS). ' : '') + 'Changing program paths, folders, sign-in or backup targets asks for your password again if you signed in more than 15 minutes ago. Old entries are deleted once a day. 0 keeps everything.',
+    [h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Sign out after this many idle hours'), idle), h('div', {}, h('label', {}, 'Keep the audit log (days)'), ak),
+      h('div', {}, h('label', {}, 'Keep finished scans in the feed (days)'), sk), h('div', {}, h('label', {}, 'Keep job history (days)'), jk))], [idle, ak, sk, jk]);
+  return { hands, notify, offsite, sso, security: sec2 };
 }
 
 boot().catch(e => toast(e.message, 'bad'));

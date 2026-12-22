@@ -120,7 +120,7 @@ HandBrake is optional too: with only MakeMKV you can keep the MKV as ripped.
 
 1. Pick the movie from your library (or press **Rip** on its Library row) and insert the disc.
 2. Choose what happens after ripping: **Convert with a preset** (a short list of popular HandBrake presets with a one-line description each, plus every preset HandBrake has), **Convert with my own command**, or **Keep the MKV as ripped**.
-3. Press the button. MakeMKV rips the longest title (change it under Advanced), then HandBrake converts it, then the file moves into `<Movies folder>/Title (Year) [tmdbid-N]/Title (Year).mkv` next to `movie.nfo` and `poster.jpg`. Existing media is never overwritten.
+3. Press the button. MakeMKV rips the main movie (the title that matches the TMDB runtime, which skips "play all" titles and decoy playlists; change it under Advanced), then HandBrake converts it, then the file moves into `<Movies folder>/Title (Year) [tmdbid-N]/Title (Year).mkv` next to `movie.nfo` and `poster.jpg`. Existing media is never overwritten.
 4. The ripped MKV is kept safe in a `pending` folder inside the staging folder until the final file is in place. If conversion fails or you cancel it, the movie shows as "ripped, not converted" and a **Convert now** button reruns just the HandBrake step. Tick "Also keep the original" to move the MKV to an Originals folder afterwards instead of deleting it.
 
 **Custom command:** type HandBrakeCLI options such as `-e x264 -q 20 --encoder-preset medium -E av_aac -B 160 --all-audio`. Leave out `-i` and `-o`; the app supplies the ripped file and output path and rejects them. No shell is involved, so only quoting matters (`--encoder-preset "very fast"`). The output is `.mkv` unless your options include `-f av_mp4`.
@@ -131,6 +131,14 @@ MakeMKV needs a license key (it has a free beta key); that is between you and Ma
 Neither program is bundled. Whether you may rip a disc depends on where you live, so check before you do.
 Movies only for now; TV discs with several episodes are planned.
 The rip code is tested against stand-ins that print MakeMKV's and HandBrake's documented output, and has not yet been run on a real disc, so please report anything odd.
+
+### Hands-free: scan, insert, next
+
+Turn on **Rip automatically when a disc goes in** (Scan page or Settings). Then for each disc: scan the box, put the disc in, take it out when the tray opens. The disc is ripped for the movie you scanned last (within 30 minutes) or the next one in the queue, and if you insert first, it waits in the drive until you scan its barcode. When the movie lands, Jellyfin is told to scan its library so it shows up right away, and a notification (ntfy, Discord, Slack, Gotify or a webhook) can tell you to insert the next one. On Linux the drive is watched with a cheap ioctl that does not spin the disc; elsewhere MakeMKV is asked every few seconds.
+
+### Scanning with a camera
+
+No USB scanner? Press **Use camera** on the Scan page. It uses the browser's built-in barcode reader (Chrome and Edge on Android, Windows and macOS). Browsers only allow the camera on `https://` or `localhost`, so put Shelf2Server behind HTTPS to scan with a phone.
 
 ## Folder cleanup
 
@@ -155,13 +163,29 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 - **Library, Download CSV** is a portable copy you can **Import CSV** anywhere. It also imports the CSV from the original single-page version of this tool.
 - To move machines, copy the `data` folder, or import the CSV.
 
-## Security
+## Accounts, roles and security
 
-- Listens on `127.0.0.1` only by default, and rejects requests with an unexpected `Host` header.
-- To use it from other devices (`--host 0.0.0.0`) it refuses to start without a password. Set one in Settings, with `python3 -m shelf2server set-password`, or with the `UPC_PASSWORD` environment variable. Passwords are stored as scrypt hashes; sessions are signed cookies that expire, and five wrong passwords in five minutes locks that address out for a while.
-- API keys stay on the server and are never sent to the browser. `config.json` is written with owner-only permissions.
-- The app uses a strict Content-Security-Policy, no inline scripts, and escapes all data it displays.
-- There is no HTTPS built in. Put it behind a reverse proxy (Caddy, nginx) if you expose it beyond your home network.
+- Listens on `127.0.0.1` only by default. On this computer with no password, the app is open and you act as admin.
+- To use it from other devices (`--host 0.0.0.0`) it refuses to start without a password. Set one in Settings, with `python3 -m shelf2server set-password`, or with the `UPC_PASSWORD` environment variable. That creates the account `admin`. With `--no-auth` on a network, the first password needs the setup code printed in the server console.
+- **People and roles** (Admin tab): *viewer* looks only; *scanner* scans, reviews and edits discs; *operator* also rips, converts, exports, cleans folders and makes backups; *admin* also changes settings, manages people, reads the audit log and restores backups. Command line: `create-user --user NAME --role scanner`, `list-users`, `reset-mfa --user NAME`.
+- **Sessions** are stored on the server (only a hash of the cookie), so signing out ends them, and Settings shows every device you are signed in on with "sign out everywhere else". Optional idle timeout. Changing a password or role signs that person out.
+- **Two-step sign-in** (any authenticator app) for local accounts.
+- **Single sign-on** with OpenID Connect (Authentik, Keycloak, Authelia, Pocket ID, Entra ID, Google, Okta): set the issuer, client ID and secret in Settings or `OIDC_*` variables, map groups to roles (`media-admins=admin, family=scanner`).
+- **API tokens** for scripts and home automation: `Authorization: Bearer s2s_...`. A token never has more rights than its owner and can expire.
+- **Audit log** of every change: who, from which address, what, and the result. Searchable, exportable to CSV, kept for 365 days by default.
+- **Dangerous settings are guarded.** Program paths must be absolute and named like the program (so they cannot point at a shell), folders cannot be system folders, and changing them, sign-in or backup targets asks for your password again after 15 minutes. `UPC_LOCK_PATHS=1` makes program paths and folders settable only by environment variable.
+- **DNS rebinding:** set `UPC_ALLOWED_HOSTS=media.example.com` when listening on the network. With no accounts, only IP addresses and this machine's own name are answered.
+- **Behind a reverse proxy** (Caddy, nginx, Traefik): set `UPC_TRUSTED_PROXIES` to the proxy's address range so the real client address is logged and throttled, and cookies are marked `Secure` over HTTPS (or force it with `UPC_COOKIE_SECURE=1`). There is no HTTPS built in.
+- Passwords are scrypt hashes; wrong passwords are throttled per account and address. API keys stay on the server and are never sent to the browser. `config.json` is owner-only. Strict Content-Security-Policy, no inline scripts, all data inserted as text.
+- **Restoring a backup never rolls back accounts, sessions, tokens or the audit log.**
+
+## Running it for a team
+
+- **Monitoring:** `/metrics` (Prometheus; admin session or token, or `UPC_METRICS_PUBLIC=1`), `/api/health` (alive), `/api/ready` (database and data folder OK), `X-Request-ID` on every response, `UPC_LOG_FORMAT=json` for log shippers. Job history survives restarts (Admin, Job history).
+- **Off-site backups:** every backup is also uploaded to an S3-compatible store (AWS S3, Backblaze B2, Wasabi, MinIO, R2) and every backup gets an SQLite integrity check.
+- **Kubernetes:** a Helm chart is in `deploy/helm/shelf2server` (non-root, read-only root filesystem, readiness and liveness probes, optional Ingress and ServiceMonitor). It runs one replica, because the library is one SQLite file.
+- **Images:** tagged releases publish multi-arch images to `ghcr.io/jafhke01345/shelf2server`, signed with cosign, with an SBOM and build provenance.
+- **Limits:** `UPC_MAX_THREADS` (64), `UPC_SOCKET_TIMEOUT` (30 s), `UPC_MAX_EVENT_STREAMS` (16).
 
 ## Bring your own TMDB key
 
@@ -173,12 +197,12 @@ This project is open about the services it relies on, because a product built on
 
 - **TMDB** is free for non-commercial use with attribution, and says a project is commercial if its primary purpose is to create revenue for its owner. Commercial use needs a separate license from TMDB ([FAQ](https://developer.themoviedb.org/docs/faq), [terms](https://www.themoviedb.org/api-terms-of-use)). The app already shows TMDB's required notice in its footer and Settings; if you sell it, get this sorted with TMDB first.
 - **UPCitemdb** free tier: 100 requests per day and 6 per minute, counted per IP address. Paid plans need a key and have higher limits ([plans](https://www.upcitemdb.com/wp/docs/main/plan), [terms](https://upcitemdb.com/terms)). Each user entering their own key is the simplest model. If you bundle a key you carry the cost and the limits.
-- No license file is included. Choose one before distributing.
+- Shelf2Server itself is MIT licensed (see `LICENSE`). That does not change the TMDB and UPCitemdb terms above.
 
 ## Development
 
 ```
-python3 -m unittest discover -s tests -t .     # 263 tests, no network needed
+python3 -m unittest discover -s tests -t .     # 299 tests, no network needed
 python3 -m tests.dev_server 8123               # full app against a fake internet, no keys needed
 ```
 
@@ -199,7 +223,12 @@ shelf2server/
   prices.py       CompSniper and eBay price lookups, medians, collection value
   db.py           SQLite schema, migrations and queries
   backup.py       backups, rotation, restore
-  auth.py         password hashing and sessions
+  auth.py         accounts, roles, sessions, API tokens, TOTP, audit log
+  oidc.py         single sign-on (OpenID Connect, code flow with PKCE)
+  autorip.py      hands-free ripping: disc-insert detection and the rip queue
+  notify.py       ntfy / Discord / Slack / Gotify / webhook notifications
+  offsite.py      S3-compatible off-site backup copies (SigV4)
+  metrics.py      Prometheus metrics
   portability.py  CSV import/export
   cleaning.py     barcode check digits and title cleanup
   static/         the web app (plain HTML, CSS and JS; no build step)
@@ -207,11 +236,11 @@ shelf2server/
 
 ### API
 
-JSON over HTTP; everything under `/api/` except `/api/health`, `/api/state` and `/api/login` needs a signed-in session when a password is set. Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`, `POST /api/process`, `GET /api/setup`, `GET /api/tidy`, `POST /api/tidy/start|apply|cancel|undo`.
+JSON over HTTP; everything under `/api/` except `/api/health`, `/api/ready`, `/api/state`, `/api/login` and the SSO routes needs a signed-in session or an API token once an account exists, and each route needs a minimum role (reads: viewer; scanning and editing: scanner; jobs, exports and backups: operator; settings, users, audit and restores: admin). Write requests must send `Content-Type: application/json` (or `text/csv` for import). Main endpoints: `POST /api/scan`, `GET /api/scans`, `POST /api/scans/<id>/confirm`, `GET /api/discs`, `PUT /api/discs/<id>`, `POST /api/export-all`, `POST /api/jellyfin/sync`, `GET /api/export.csv`, `POST /api/import`, `GET|POST /api/backups`, `GET /api/discs/<id>` (with price breakdown), `POST /api/prices/refresh`, `GET /api/prices`, `POST /api/prices/cancel`, `GET /api/audio`, `POST /api/audio/start`, `POST /api/audio/cancel`, `POST /api/process`, `GET /api/setup`, `GET /api/tidy`, `POST /api/tidy/start|apply|cancel|undo`, `GET /api/autorip`, `POST /api/autorip/queue`, `POST /api/jellyfin/refresh`, `GET /api/events` (server-sent events), `GET|POST /api/users`, `PUT|DELETE /api/users/<id>`, `GET /api/audit`, `GET /api/audit.csv`, `GET /api/jobs`, `GET|POST /api/tokens`, `DELETE /api/tokens/<id>`, `GET /api/me`, `GET /api/me/sessions`, `POST /api/me/mfa/setup|enable|disable`, `GET /api/me/export`, `GET /metrics`.
 
 ## Troubleshooting
 
 - **"Barcode database has no entry"**: not every disc is listed. Open **Review**, type the title, or search TMDB by name.
 - **"Rate limiting"**: the free UPCitemdb tier is slow on purpose (one disc per 10 seconds, 100 a day). Scans wait and retry on their own.
-- **"Refusing to listen on ... without a password"**: see Security above.
+- **"Refusing to listen on ... without a password"**: see "Accounts, roles and security" above.
 - Logs are in `data/logs/app.log`.

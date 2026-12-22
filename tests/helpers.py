@@ -114,7 +114,8 @@ class AppCase(unittest.TestCase):
         self.web = FakeWeb()
         self.sleeps = []
         self.app = App(self.tmp + "/data", fetch=self.web, sleep=self.sleeps.append, start_workers=False)
-        self.app.config.update({"tmdb_api_key": "k" * 32, "upc_min_interval": 0})
+        # Never open a real tray on the machine running the tests
+        self.app.config.update({"tmdb_api_key": "k" * 32, "upc_min_interval": 0, "rip_auto_eject": False})
         self.app.limiter.interval = 0
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.addCleanup(self.app.close)

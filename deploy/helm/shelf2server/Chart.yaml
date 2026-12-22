@@ -1,0 +1,14 @@
+apiVersion: v2
+name: shelf2server
+description: Scan DVD barcodes and get Jellyfin-ready metadata, folders and NFO files.
+type: application
+version: 0.1.0
+appVersion: "1.9.0"
+home: https://github.com/Jafhke01345/Shelf2Server
+sources:
+  - https://github.com/Jafhke01345/Shelf2Server
+keywords:
+  - jellyfin
+  - dvd
+  - media
+  - barcode
