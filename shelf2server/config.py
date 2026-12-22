@@ -122,8 +122,14 @@ def check_dir(key, value, data_dir=None):
     norm = real.replace("\\", "/").rstrip("/") or "/"
     if norm == "/" or re.match(r"^[A-Za-z]:$", norm):
         raise PathError("%s cannot be the root of a drive" % key)
+    # Check the path as typed and as resolved, with and without a drive letter (on Windows "/etc" becomes "D:\etc").
+    forms = set()
+    for p in (path, real):
+        n = p.replace("\\", "/").rstrip("/") or "/"
+        forms.add(n)
+        forms.add(re.sub(r"^[A-Za-z]:", "", n) or "/")
     for sysdir in SYSTEM_DIRS:
-        if norm == sysdir or norm.startswith(sysdir + "/"):
+        if any(f == sysdir or f.startswith(sysdir + "/") for f in forms):
             raise PathError("%s cannot be inside the system folder %s" % (key, sysdir))
     m = re.match(r"^[A-Za-z]:/([^/]+)", norm)
     if m and m.group(1).lower() in WINDOWS_DIRS:
