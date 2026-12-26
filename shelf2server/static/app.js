@@ -354,15 +354,47 @@ async function viewRestoration() {
   const deint = h('select', {}, h('option', { value: 'auto' }, 'Automatic (DVD telecine candidate detection)'), h('option', { value: 'off' }, 'Keep original frame structure'), h('option', { value: 'force' }, 'Force deinterlace'));
   const status = h('div', { class: 'job' });
   const tools = h('p', { class: 'small muted' }, 'Checking FFmpeg, ffprobe and Video2X…');
+  let refreshBusy = false;
+  const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
   const refresh = async () => {
-    const s = await api('/api/restoration');
-    tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
-    const j = s.job;
-    status.replaceChildren(j ? h('div', {}, h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status), h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
-      h('p', { class: 'small muted' }, (j.stage || '') + ' · ' + (j.percent || 0) + '%'),
-      j.output ? h('p', { class: 'small' }, j.output) : null,
-      ['starting','probing','preparing','upscaling','encoding','validating','cancelling'].includes(j.status) ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); }) }, 'Cancel job') : null) : h('p', { class: 'muted' }, 'No restoration job yet.'));
-    if (j && ['starting','probing','preparing','upscaling','encoding','validating','cancelling'].includes(j.status) && S.view === 'restoration') S.restorationTimer = setTimeout(refresh, 2500);
+    if (refreshBusy || S.view !== 'restoration') return;
+    refreshBusy = true;
+    try {
+      const s = await api('/api/restoration');
+      if (S.view !== 'restoration') return;
+      tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
+      const j = s.job;
+      if (!j) {
+        status.replaceChildren(h('p', { class: 'muted' }, 'No restoration job yet.'));
+      } else {
+        const active = activeStatuses.includes(j.status);
+        const pct = Number(j.percent);
+        const progress = h('progress', { class: 'restoration-progress', max: 100 });
+        if (Number.isFinite(pct) && (pct > 0 || j.status === 'done')) progress.value = Math.max(0, Math.min(100, pct));
+        const elapsed = Math.max(0, Number(j.elapsed_seconds) || (j.started_at ? Math.floor(Date.now() / 1000 - j.started_at) : 0));
+        const mins = Math.floor(elapsed / 60), secs = elapsed % 60;
+        const progressLabel = j.status === 'done' ? '100% complete' :
+          (Number.isFinite(pct) && pct > 0 ? Math.round(pct) + '%' : (active ? 'Processing · percentage unavailable' : 'Progress unavailable'));
+        status.replaceChildren(
+          h('div', {},
+            h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status),
+              h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
+            progress,
+            h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
+            j.error ? h('p', { class: 'small msg bad' }, j.error) : null,
+            j.output ? h('p', { class: 'small' }, j.output) : null,
+            active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
+      }
+    } catch (e) {
+      if (S.view === 'restoration') status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
+    } finally {
+      refreshBusy = false;
+      clearTimeout(S.restorationTimer);
+      S.restorationTimer = null;
+      if (S.view === 'restoration') {
+        S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
+      }
+    }
   };
   const start = guard(async () => {
     if (!source.value.trim()) throw new Error('Enter the full path to a movie file inside the configured Movies library');
