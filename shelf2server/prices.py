@@ -233,6 +233,8 @@ class PriceService:
         disc = db.get_disc(disc_id)
         if not disc:
             raise SourceError("Movie not found")
+        if disc.get("library_type") != "commercial" or not disc.get("include_in_value", 1):
+            raise SourceError("UPC-based pricing is disabled for this personal/archive item. Enable collection valuation in Edit only for a commercial release.")
         try:
             source, kind, comps, q = self.lookup(disc, query)
         except RateLimited as exc:
