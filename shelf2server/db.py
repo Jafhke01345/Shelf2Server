@@ -242,12 +242,13 @@ class Database:
             elif f == "custom_category":
                 v = "" if v is None else str(v).strip()[:80]
             elif f == "include_in_value":
-                v = 1 if str(v).lower() in ("1", "true", "yes", "on") else 0
+                if "include_in_value" not in data:
+                    v = 0 if data.get("library_type") in ("personal", "archive", "custom") else 1
+                else:
+                    v = 1 if str(v).lower() in ("1", "true", "yes", "on") else 0
             else:
                 v = "" if v is None else str(v).strip()
             d[f] = v
-        if d.get("library_type") in ("personal", "archive", "custom") and "include_in_value" not in data:
-            d["include_in_value"] = 0
         d["folder"] = folder_name(d["title"], d["year"], d["tmdb_id"])
         return d
 
