@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import unittest
 from pathlib import Path
 
-from shelf2server.restoration import RestorationError, RestorationService, _is_telecine_candidate, _run, probe_media
+from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,\n                                       _is_telecine_candidate, _run, probe_media)
 
 
 class RestorationHelpers(unittest.TestCase):
@@ -70,7 +70,17 @@ class RestorationHelpers(unittest.TestCase):
         self.assertTrue(any("cancelled" in message.lower() for message in errors))
         self.assertIsNone(observed[-1])
 
-    def test_status_reports_live_elapsed_time(self):
+
+    def test_nvidia_gpu_selection_avoids_integrated_device_zero(self):
+        listing = "0. AMD Radeon Graphics\\n1. NVIDIA GeForce RTX 5090\\n2. Intel Graphics"
+        self.assertEqual(_nvidia_gpu_index(listing), "1")
+        self.assertIsNone(_nvidia_gpu_index("0. AMD Radeon Graphics"))
+
+    def test_nvenc_fallback_detects_driver_and_encoder_errors(self):
+        self.assertTrue(_is_nvenc_error("Cannot load libnvidia-encode.so.1"))
+        self.assertTrue(_is_nvenc_error("Unknown encoder 'h264_nvenc'"))
+        self.assertFalse(_is_nvenc_error("Invalid subtitle stream"))
+\n    def test_status_reports_live_elapsed_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = RestorationService(SimpleNamespace(data_dir=tmp))
             service.job = {"status": "upscaling", "started_at": time.time() - 4}
