@@ -48,7 +48,10 @@ def _run(args, timeout=30, cancel_event=None, process_callback=None):
     try:
         while True:
             if cancel_event and cancel_event.is_set():
-                p.terminate()
+                try:
+                    p.terminate()
+                except ProcessLookupError:
+                    pass
                 try:
                     out, err = p.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
@@ -260,7 +263,10 @@ class RestorationService:
         self._cancel.set()
         proc = self._proc
         if proc and proc.poll() is None:
-            proc.terminate()
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
         with self.lock:
             if self.job and self.job.get("status") in ACTIVE:
                 self.job.update(status="cancelling", message="Stopping restoration")
