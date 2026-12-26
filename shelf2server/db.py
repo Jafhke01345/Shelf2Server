@@ -246,7 +246,7 @@ class Database:
             else:
                 v = "" if v is None else str(v).strip()
             d[f] = v
-        if d.get("library_type") in ("personal", "archive") and "include_in_value" not in data:
+        if d.get("library_type") in ("personal", "archive", "custom") and "include_in_value" not in data:
             d["include_in_value"] = 0
         d["folder"] = folder_name(d["title"], d["year"], d["tmdb_id"])
         return d
