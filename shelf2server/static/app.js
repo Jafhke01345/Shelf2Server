@@ -14,7 +14,7 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const c of kids.flat()) { if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(String(c))); }
   return e;
 };
-const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '' };
+const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '' };
 try { S.muted = localStorage.getItem('muted') === '1'; } catch (e) {}
 
 /* ---------- appearance ---------- */
@@ -236,7 +236,7 @@ async function poll(now) {
 const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
-  clearTimeout(S.ripTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
+  clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
   $('#view').replaceChildren();
@@ -451,11 +451,33 @@ async function viewRip() {
 /* ---------- DASHBOARD ---------- */
 async function viewDashboard() {
   const tiles = h('div'), job = h('div', { class: 'job' }), jf = h('div', { class: 'row' });
+  const system = h('div', { class: 'row' }), systemNote = h('p', { class: 'small muted' }, 'Reading host capabilities…');
+  const systemCard = h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'System'), h('span', { class: 'chip neutral' }, 'HOST')), system, systemNote);
   $('#view').append(h('h2', {}, 'Dashboard'), h('div', { class: 'card' }, h('h2', {}, 'Disc pipeline'),
     h('p', { class: 'muted small' }, 'From scan to your Jellyfin folder. Click a number to see those movies in the Library. Movies imported from Jellyfin are not part of this count.'), tiles),
-    h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard(),
+    systemCard, h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard(),
     h('div', { class: 'card' }, h('h2', {}, 'Jellyfin'), jf),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { location.hash = '#scan'; } }, 'Scan discs'), S.rip.makemkv ? h('button', { onclick: () => { location.hash = '#rip'; } }, 'Rip a disc') : null, h('button', { onclick: () => { location.hash = '#library'; } }, 'Open Library')));
+  const drawSystem = async () => {
+    if (S.view !== 'dashboard' || !systemCard.isConnected) return;
+    try {
+      const d = await api('/api/hardware'), cpu = d.system && d.system.cpu_percent, mem = d.memory || {};
+      const metric = (name, value, detail) => h('div', { class: 'chip neutral' }, h('b', {}, name + ' '), value, detail ? h('span', { class: 'muted' }, ' · ' + detail) : null);
+      const items = [metric('CPU', cpu == null ? 'Unavailable' : Math.round(cpu) + '%',
+        (d.system.logical_cpu_count || '—') + ' logical cores'),
+        metric('RAM', mem.percent == null ? 'Unavailable' : Math.round(mem.percent) + '%',
+          mem.total_bytes ? (mem.used_bytes / 1073741824).toFixed(1) + ' / ' + (mem.total_bytes / 1073741824).toFixed(1) + ' GB' : '')];
+      (d.gpus || []).forEach(g => items.push(metric('GPU', g.name || 'NVIDIA', g.utilization_percent == null ? 'utilization unavailable' : Math.round(g.utilization_percent) + '%')));
+      system.replaceChildren(...items);
+      systemNote.textContent = (d.system.system || 'Host') + ' · ' + (d.system.machine || 'architecture unavailable') +
+        (d.temperatures && d.temperatures.length ? ' · ' + d.temperatures.length + ' temperature sensor(s)' : ' · temperature sensors unavailable');
+    } catch (e) {
+      system.replaceChildren(h('span', { class: 'chip review' }, 'Telemetry unavailable'));
+      systemNote.textContent = e.message;
+    }
+    S.hardwareTimer = setTimeout(drawSystem, 10000);
+  };
+  drawSystem();
   mountStats(tiles, true, true);
   const drawJob = async () => {
     clearTimeout(S.ripTimer);
