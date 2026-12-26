@@ -213,11 +213,11 @@ This project is open about the services it relies on, because a product built on
 - Shelf2Server itself is MIT licensed (see `LICENSE`). That does not change the TMDB and UPCitemdb terms above.
 
 
-### Personal and archival media
+### Two main upscaling workflows and custom categories
 
-The Library distinguishes **Commercial release**, **Personal video**, and **Historical / archival footage**. Home movies, family recordings, digitized tapes, newsreels and downloaded archival clips can be categorized independently of retail movies and TV. These categories are filterable in the Library and are carried into item details.
+The main interface is organized around two workflows: **DVD Upscaling** (the existing disc scan, MakeMKV and HandBrake path) and **Home Movie Upscaling** (AI restoration for family recordings and personal video files). Supporting engines and advanced processing controls remain available behind these workflows rather than becoming separate top-level tools.
 
-Each item also has an explicit **Include in UPC-based collection valuation** checkbox. It defaults off for new personal/archive entries and on for commercial releases. When off, the item is excluded from automatic and manual UPC price lookups and from the collection-value total. It can be switched on or off per item at any time; this is intentionally independent from the category, so an unusual item can be opted in deliberately. Existing library entries are preserved as commercial/valued until an owner reclassifies them.
+Library entries can be marked as commercial releases or home movies. For anything else, choose **My own category** and enter a label such as “War footage”, “News archive” or “Downloaded documentary”. The custom label is saved with the item and shown in the Library. New home movies and custom-category items are excluded from UPC-based valuation by default. The **Include in UPC-based collection valuation** checkbox remains available as an explicit opt-in. Existing library entries are preserved; no items or source files are deleted.
 
 ## Development
 
