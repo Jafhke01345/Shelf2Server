@@ -21,8 +21,8 @@ PROFILES = {
     "dvd_animation": {"label": "DVD · Animation", "source": "dvd", "model": "realesr-animevideov3", "scale": 2, "native": True},
     "bluray_live_action": {"label": "Blu-ray · Live action", "source": "bluray", "model": "realesrgan-plus", "scale": 4},
     "bluray_animation": {"label": "Blu-ray · Animation", "source": "bluray", "model": "realesr-animevideov3", "scale": 2},
-    "uhd_live_action": {"label": "UHD Blu-ray · Live action", "source": "uhd", "model": "realesrgan-plus", "scale": 4},
-    "uhd_animation": {"label": "UHD Blu-ray · Animation", "source": "uhd", "model": "realesr-animevideov3", "scale": 1},
+    "uhd_live_action": {"label": "UHD Blu-ray · Live action", "source": "uhd", "model": "", "scale": 1},
+    "uhd_animation": {"label": "UHD Blu-ray · Animation", "source": "uhd", "model": "", "scale": 1},
     "conservative": {"label": "Conservative · No AI upscale", "source": "any", "model": "", "scale": 1},
 }
 
