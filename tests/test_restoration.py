@@ -5,6 +5,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,
@@ -32,14 +33,9 @@ class RestorationHelpers(unittest.TestCase):
             }, {"codec_type": "audio"}],
             "format": {"duration": "120.5"}
         }
-        with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / "fake-ffprobe"
-            exe.write_text(
-                "#!%s\nimport json\nprint(json.dumps(%r))\n" %
-                (sys.executable, payload), encoding="utf-8"
-            )
-            exe.chmod(0o755)
-            result = probe_media("sample.mkv", str(exe))
+        with patch("shelf2server.restoration._run", return_value=json.dumps(payload)) as run:
+            result = probe_media("sample.mkv", "ffprobe")
+            run.assert_called_once()
         self.assertEqual(result["width"], 720)
         self.assertEqual(result["height"], 480)
         self.assertAlmostEqual(result["frame_rate"], 30000 / 1001, places=4)
