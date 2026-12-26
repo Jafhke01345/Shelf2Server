@@ -154,6 +154,7 @@ MIGRATIONS = [
     # Distinguish retail releases from personal/archive media and explicitly control collection valuation.
     "ALTER TABLE discs ADD COLUMN library_type TEXT NOT NULL DEFAULT 'commercial';",
     "ALTER TABLE discs ADD COLUMN include_in_value INTEGER NOT NULL DEFAULT 1;",
+    "ALTER TABLE discs ADD COLUMN custom_category TEXT NOT NULL DEFAULT '';",
 ]
 # Tables that belong to the running server rather than the library: a restore must never roll them back
 # (restoring an old backup must not delete accounts and leave the server open, or resurrect revoked tokens).
@@ -161,7 +162,7 @@ AUTH_TABLES = ("users", "sessions", "api_tokens", "audit")
 
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
-    "director", "cast_names", "plot", "poster_path", "notes", "library_type", "include_in_value",
+    "director", "cast_names", "plot", "poster_path", "notes", "library_type", "custom_category", "include_in_value",
 ]
 SORTS = {"price": "price_median", "title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
          "runtime": "CAST(runtime AS INTEGER)", "upc": "upc"}
@@ -237,7 +238,9 @@ class Database:
             elif f == "kind":
                 v = "tv" if v == "tv" else "movie"
             elif f == "library_type":
-                v = v if v in ("commercial", "personal", "archive") else "commercial"
+                v = v if v in ("commercial", "personal", "archive", "custom") else "commercial"
+            elif f == "custom_category":
+                v = "" if v is None else str(v).strip()[:80]
             elif f == "include_in_value":
                 v = 1 if str(v).lower() in ("1", "true", "yes", "on") else 0
             else:
