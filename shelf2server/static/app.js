@@ -14,7 +14,7 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const c of kids.flat()) { if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(String(c))); }
   return e;
 };
-const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '' };
+const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '', viewToken: 0 };
 try { S.muted = localStorage.getItem('muted') === '1'; } catch (e) {}
 
 /* ---------- appearance ---------- */
@@ -29,7 +29,7 @@ function setMuted(m) { S.muted = m; try { localStorage.setItem('muted', m ? '1' 
 
 /* ---------- API + feedback ---------- */
 async function api(path, { method = 'GET', body, raw, reauth } = {}) {
-  const opt = { method, headers: {}, credentials: 'same-origin' };
+  const opt = { method, headers: {}, credentials: 'same-origin', cache: 'no-store' };
   if (body !== undefined) { opt.headers['Content-Type'] = raw ? 'text/csv' : 'application/json'; opt.body = raw ? body : JSON.stringify(body); }
   else if (method !== 'GET') opt.headers['Content-Type'] = 'application/json';
   if (reauth) opt.headers['X-Reauth-Password'] = reauth;
@@ -236,6 +236,7 @@ async function poll(now) {
 const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, restoration: viewRestoration, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
+  S.viewToken += 1;
   clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); clearTimeout(S.restorationTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
@@ -346,8 +347,9 @@ function presetHint(pr, name) { return (pr.popular.find(p => p.name === name) ||
 
 /* ---------- RIP (MakeMKV + HandBrake) ---------- */
 async function viewRestoration() {
+  const viewToken = S.viewToken;
   const st = await api('/api/restoration');
-  if (S.view !== 'restoration') return;
+  if (S.view !== 'restoration' || S.viewToken !== viewToken) return;
   const source = h('input', { type: 'text', placeholder: '/path/to/Movies/Movie/Movie.mkv', autocomplete: 'off' });
   const output = h('input', { type: 'text', placeholder: 'Optional output path (default: Movie.restored.mkv)', autocomplete: 'off' });
   const profile = h('select', {}, Object.entries(st.profiles || {}).map(([key, p]) => h('option', { value: key }, p.label)));
@@ -358,11 +360,11 @@ async function viewRestoration() {
   let keepPolling = true;
   const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
   const refresh = async () => {
-    if (refreshBusy || S.view !== 'restoration' || !status.isConnected) return;
+    if (refreshBusy || S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
     refreshBusy = true;
     try {
       const s = await api('/api/restoration');
-      if (S.view !== 'restoration' || !status.isConnected) return;
+      if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
       tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
       const j = s.job;
       if (!j) {
@@ -391,10 +393,13 @@ async function viewRestoration() {
       if (S.view === 'restoration' && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
     } finally {
       refreshBusy = false;
-      clearTimeout(S.restorationTimer);
-      S.restorationTimer = null;
-      if (keepPolling && S.view === 'restoration' && status.isConnected) {
-        S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
+      // A request from an older view must never cancel or replace the current view's timer.
+      if (S.viewToken === viewToken) {
+        clearTimeout(S.restorationTimer);
+        S.restorationTimer = null;
+        if (keepPolling && S.view === 'restoration' && status.isConnected) {
+          S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
+        }
       }
     }
   };
