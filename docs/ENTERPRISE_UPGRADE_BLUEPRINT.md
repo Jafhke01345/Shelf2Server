@@ -245,18 +245,46 @@ These are worthwhile differentiators, ranked below core ripping reliability:
 | 8 | Enterprise observability/security/release hardening | Medium | Security regression suite and deployment docs |
 | 9 | Optional multi-station management | Very high | Separate architecture review and threat model |
 
-## 8. Questions to resolve before implementation
+## 8. Confirmed deployment and hardware requirements
 
-These materially affect the hardware and workflow design; do not guess:
+The owner has confirmed the following project requirements:
 
-1. What operating system hosts the optical drive and Shelf2Server most of the time (Windows, Linux, macOS)?
-2. What CPU and GPU are in that machine, including GPU model(s)?
-3. Is the current install native, Docker, or both?
-4. Which optical formats should be first-class: DVD only, DVD + Blu-ray, or UHD Blu-ray too?
-5. For hardware encoding, should the default remain the current software preset until the user explicitly opts into a verified hardware profile? **Recommendation: yes.**
-6. Should multi-drive support be a priority now, or should we first ship hardware monitoring and verified hardware encoding for the existing single-drive workflow?
+- **Operating systems:** multi-architecture support is required; the exact host OS/platform mix is still to be confirmed from the forthcoming hardware photos and deployment details.
+- **Install modes:** support both native installation and Docker.
+- **Disc formats:** DVD, Blu-ray and UHD Blu-ray are all in scope.
+- **Drive topology:** support a single-drive setup and an expandable multi-drive configuration.
+- **CPU/GPU:** exact models are pending photos of the host rig. Do not assume a vendor, model, encoder, driver or platform capability until detected or confirmed.
+
+### Cross-platform strategy
+
+“Peak condition for all architectures” means capability-based optimization, not pretending every platform exposes identical hardware features.
+
+- Build a common telemetry and encoder-capability interface with OS/vendor-specific adapters.
+- Detect the actual OS, CPU architecture, CPU features, GPU vendor/model, driver, HandBrake build and available encoders at runtime.
+- Prefer native host execution for optical-drive access and hardware telemetry when Docker device passthrough cannot expose required capabilities.
+- Make Docker support explicit: document device mappings, permissions, GPU runtime requirements, host paths and limitations per platform.
+- Keep the native install path first-class; neither install mode should be a second-class afterthought.
+- Provide graceful fallbacks when a GPU API, sensor, codec or device is unavailable.
+- Maintain a tested compatibility matrix rather than promising universal support without hardware validation.
+
+### Format-specific implementation gates
+
+- DVD, Blu-ray and UHD Blu-ray require separate real-disc test coverage, including title selection, audio/subtitle preservation, chapter handling and output verification.
+- UHD support must validate the actual optical drive, firmware, host OS, MakeMKV version and disc access path. Do not infer UHD capability from a GPU model.
+- Multiple optical drives require per-drive discovery, locking, health/error state and independent extraction workers; encode concurrency remains separately bounded by CPU/GPU capacity.
+
+### Remaining questions (awaiting the rig photos)
+
+1. Exact host CPU model(s), GPU model(s), RAM and storage layout.
+2. Which operating systems and CPU architectures must be supported in the first release (for example x86-64 Windows/Linux, ARM64 Linux/macOS).
+3. Which optical drives and connection types are available, and which are UHD-capable.
+4. Which GPU(s) are physically installed and which OS will run HandBrake most often.
+
+The owner recommends broad architecture support, both native and Docker installation modes, all three disc formats, and single-to-multiple-drive scalability. Hardware-specific tuning remains pending the photos and capability detection.
 
 ## 9. Definition of done for every upgrade
+
+
 
 - Existing tests pass and new tests cover the new behavior.
 - Physical ripping and current HandBrake output remain regression-tested.
