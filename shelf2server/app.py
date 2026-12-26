@@ -135,7 +135,12 @@ class App:
                 with lock:
                     job = dict(job)
             return {k: job.get(k) for k in keys if k in job}
+        restoration = job_of(self.restoration, ("id", "status", "stage", "percent", "message", "profile",
+                                                     "started_at", "finished_at", "output", "error"))
+        if restoration and restoration.get("started_at"):
+            restoration["elapsed_seconds"] = max(0, int((restoration.get("finished_at") or time.time()) - restoration["started_at"]))
         return {"rip": job_of(self.rip, ("id", "status", "stage", "percent", "message", "disc_id", "disc_title", "mode")),
+                "restoration": restoration,
                 "subs": job_of(self.subs, ("status", "index", "total", "current")),
                 "audio": job_of(self.audio, ("status", "index", "total", "current")),
                 "prices": job_of(self.prices, ("status", "done", "total")),
