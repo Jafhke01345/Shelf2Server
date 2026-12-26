@@ -107,7 +107,7 @@ def _is_telecine_candidate(info):
 def _nvidia_gpu_index(output):
     """Return the first enumerated NVIDIA Vulkan device index, if one is listed."""
     for line in str(output or "").splitlines():
-        match = re.match(r"^\\s*(\\d+)\\.\\s*(.+)$", line)
+        match = re.match(r"^\s*(\d+)\.\s*(.+)$", line)
         if match and "nvidia" in match.group(2).lower():
             return match.group(1)
     return None
