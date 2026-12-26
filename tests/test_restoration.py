@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+from tests.helpers import AppCase
 from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,
                                        _is_telecine_candidate, _run, probe_media)
 
@@ -100,6 +101,20 @@ class RestorationHelpers(unittest.TestCase):
             self.assertEqual(service.job["status"], "failed")
             self.assertIn("error", service.job)
             self.assertEqual(len(service.history), 1)
+
+
+class RestorationLiveState(AppCase):
+    def test_live_state_includes_restoration_status_and_elapsed_time(self):
+        self.app.restoration.job = {
+            "id": "live-test", "status": "upscaling", "stage": "video2x",
+            "percent": 0, "message": "Running Video2X",
+            "started_at": time.time() - 4,
+        }
+        state = self.app.live_state()
+        self.assertEqual(state["restoration"]["id"], "live-test")
+        self.assertEqual(state["restoration"]["status"], "upscaling")
+        self.assertGreaterEqual(state["restoration"]["elapsed_seconds"], 3)
+
 
 
 if __name__ == "__main__":
