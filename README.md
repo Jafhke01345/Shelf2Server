@@ -212,6 +212,13 @@ This project is open about the services it relies on, because a product built on
 - **UPCitemdb** free tier: 100 requests per day and 6 per minute, counted per IP address. Paid plans need a key and have higher limits ([plans](https://www.upcitemdb.com/wp/docs/main/plan), [terms](https://upcitemdb.com/terms)). Each user entering their own key is the simplest model. If you bundle a key you carry the cost and the limits.
 - Shelf2Server itself is MIT licensed (see `LICENSE`). That does not change the TMDB and UPCitemdb terms above.
 
+
+### Personal and archival media
+
+The Library distinguishes **Commercial release**, **Personal video**, and **Historical / archival footage**. Home movies, family recordings, digitized tapes, newsreels and downloaded archival clips can be categorized independently of retail movies and TV. These categories are filterable in the Library and are carried into item details.
+
+Each item also has an explicit **Include in UPC-based collection valuation** checkbox. It defaults off for new personal/archive entries and on for commercial releases. When off, the item is excluded from automatic and manual UPC price lookups and from the collection-value total. It can be switched on or off per item at any time; this is intentionally independent from the category, so an unusual item can be opted in deliberately. Existing library entries are preserved as commercial/valued until an owner reclassifies them.
+
 ## Development
 
 ```
