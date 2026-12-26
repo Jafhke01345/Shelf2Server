@@ -231,9 +231,12 @@ class RestorationService:
             result = probe_media(partial)
             if result["width"] < 640 or result["duration"] <= 0:
                 raise RestorationError("Output validation failed; original file was left untouched")
-            if output.exists():
+            try:
+                # Same-directory hard-link publication is atomic and cannot overwrite an existing file.
+                os.link(str(partial), str(output))
+                partial.unlink()
+            except FileExistsError:
                 raise RestorationError("Output appeared while restoration was running; refusing to overwrite it")
-            os.rename(str(partial), str(output))
             self._update(status="done", stage="complete", percent=100, message="Restoration complete",
                          finished_at=time.time(), output=str(output), media=result)
         except Exception as exc:
