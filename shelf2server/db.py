@@ -151,6 +151,9 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_jobs_kind ON jobs(kind, id);
     """,
+    # Distinguish retail releases from personal/archive media and explicitly control collection valuation.
+    "ALTER TABLE discs ADD COLUMN library_type TEXT NOT NULL DEFAULT 'commercial';",
+    "ALTER TABLE discs ADD COLUMN include_in_value INTEGER NOT NULL DEFAULT 1;",
 ]
 # Tables that belong to the running server rather than the library: a restore must never roll them back
 # (restoring an old backup must not delete accounts and leave the server open, or resurrect revoked tokens).
@@ -158,7 +161,7 @@ AUTH_TABLES = ("users", "sessions", "api_tokens", "audit")
 
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
-    "director", "cast_names", "plot", "poster_path", "notes",
+    "director", "cast_names", "plot", "poster_path", "notes", "library_type", "include_in_value",
 ]
 SORTS = {"price": "price_median", "title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
          "runtime": "CAST(runtime AS INTEGER)", "upc": "upc"}
@@ -233,9 +236,15 @@ class Database:
                 v = (str(v).strip() or None) if v else None
             elif f == "kind":
                 v = "tv" if v == "tv" else "movie"
+            elif f == "library_type":
+                v = v if v in ("commercial", "personal", "archive") else "commercial"
+            elif f == "include_in_value":
+                v = 1 if str(v).lower() in ("1", "true", "yes", "on") else 0
             else:
                 v = "" if v is None else str(v).strip()
             d[f] = v
+        if d.get("library_type") in ("personal", "archive") and "include_in_value" not in data:
+            d["include_in_value"] = 0
         d["folder"] = folder_name(d["title"], d["year"], d["tmdb_id"])
         return d
 
@@ -394,7 +403,7 @@ class Database:
                 "high": r["high"] or 0.0, "asking": int(r["asking"] or 0), "updated": r["updated"]}
 
     def priceable(self):
-        return self._all("SELECT id, title, price_at FROM discs ORDER BY id")
+        return self._all("SELECT id, title, price_at FROM discs WHERE include_in_value=1 AND library_type='commercial' ORDER BY id")
 
     def set_price(self, disc_id, stats, source, kind, comps, query, note):
         self._run("UPDATE discs SET price_median=?,price_mean=?,price_low=?,price_high=?,price_count=?,price_source=?,price_kind=?,"
