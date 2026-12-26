@@ -151,7 +151,7 @@ async function boot() {
   const who = $('#who'); who.hidden = !(S.me && S.me.id); if (S.me) who.textContent = (S.me.display_name || S.me.username) + ' · ' + S.me.role;
   $('#signout').hidden = !(S.me && S.me.id);
 }
-function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
+function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-restoration').hidden = !adv(); $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
 $('#signout').addEventListener('click', guard(async () => { await api('/api/logout', { method: 'POST' }); showLogin(); }));
 /* Live updates: the server pushes a small state snapshot whenever something changes; polling stays as a fallback. */
 function live() {
