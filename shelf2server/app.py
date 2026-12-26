@@ -19,6 +19,7 @@ from .db import Database
 from .jellyfin import JellyfinClient, export_disc, root_for
 from .jfimport import JellyfinImport
 from .rip import RipService
+from .restoration import RestorationService
 from .scanner import ScanService
 from .audio import AudioService
 from .autorip import AutoRip
@@ -67,6 +68,7 @@ class App:
         self.limiter = RateLimiter(self.config.get("upc_min_interval"))
         self.scanner = ScanService(self)
         self.rip = RipService(self)
+        self.restoration = RestorationService(self)
         self.jfimport = JellyfinImport(self)
         self.subs = SubsService(self)
         self.audio = AudioService(self)
@@ -111,7 +113,7 @@ class App:
 
     def jobs_running(self):
         out = {}
-        for kind in ("rip", "subs", "audio", "tidy", "prices", "jfimport"):
+        for kind in ("rip", "subs", "audio", "tidy", "prices", "jfimport", "restoration"):
             svc = getattr(self, kind, None)
             try:
                 st = svc.status() if svc else None
@@ -159,6 +161,7 @@ class App:
     def close(self):
         self.stopping.set()
         self.rip.cancel()
+        self.restoration.close()
         self.subs.cancel()
         self.audio.cancel()
         self.tidy.cancel()
