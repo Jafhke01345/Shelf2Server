@@ -362,6 +362,12 @@ def jobs(h):
 
 
 # ---------------------------------------------------------------- monitoring
+@route("GET", "/api/hardware")
+def hardware(h):
+    """Authenticated, best-effort host telemetry; unavailable sensors remain null/empty."""
+    h.send_json(h.app.hardware.snapshot(), headers={"Cache-Control": "no-store"})
+
+
 @route("GET", "/metrics", public=True)
 def metrics(h):
     if os.environ.get("UPC_METRICS_PUBLIC") != "1":
