@@ -10,6 +10,7 @@ from . import __version__
 from .auth import Auth
 from .backup import BackupManager
 from .metrics import Metrics
+from .hardware import HardwareMonitor
 from .notify import Notifier
 from .offsite import Offsite
 from .oidc import Oidc
@@ -40,6 +41,7 @@ class App:
         self.config = Config(os.path.join(self.data_dir, "config.json"))
         self.ctx = threading.local()          # the signed-in user of the request being handled (for job history)
         self.metrics = Metrics()
+        self.hardware = HardwareMonitor()
         self.notifier = Notifier(self)
         self.offsite = Offsite(self)
         self.oidc = Oidc(self)
