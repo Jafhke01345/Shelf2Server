@@ -121,7 +121,8 @@ class App:
                 st = None
             job = (st or {}).get("job") if isinstance(st, dict) and "job" in (st or {}) else st
             out[kind] = bool(isinstance(job, dict) and job.get("status") in ("starting", "scanning", "ripping", "encoding", "moving",
-                                                                              "subtitles", "running", "working", "matching", "applying"))
+                                                                              "subtitles", "running", "working", "matching", "applying",
+                                                                              "probing", "preparing", "upscaling", "validating", "cancelling"))
         return out
 
     def live_state(self):
