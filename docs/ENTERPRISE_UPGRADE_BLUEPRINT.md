@@ -360,3 +360,30 @@ The supplied description does not establish actual free disk space, filesystem, 
 6. Increase concurrency and add multi-drive extraction only after repeatable benchmarks and fault-injection tests.
 
 Interpret “peak performance across architectures” as the best verified configuration per host, not one universal setting or a promise of identical capability on every OS/GPU combination.
+
+
+## 12. Operating-system clarification: EndeavourOS is the user's active environment
+
+The user has clarified that they run **EndeavourOS**. Treat EndeavourOS (Arch Linux-based) as the active primary development and validation environment unless the user later confirms a dual-boot or separate Windows installation. The earlier Windows 11 specification came from the supplied prebuilt listing and must not be treated as confirmation that Windows is currently installed or used.
+
+### Updated platform order
+
+1. **EndeavourOS / Arch Linux x86-64:** first native integration and performance validation target on the Ryzen 7 9800X3D + RTX 5090 workstation.
+2. **Linux Docker:** first container validation target on the same machine, with explicit optical-device and NVIDIA GPU passthrough.
+3. **Windows 11 x64:** supported platform target and CI/build validation, but not assumed to be the user's active OS.
+4. **Other Linux distributions:** Ubuntu/Debian/Fedora family compatibility through documented dependencies and capability detection; avoid Arch-only assumptions in core code.
+5. **macOS and ARM64:** capability-based support after Linux/Windows workflows are stable and media-tool dependencies are verified.
+
+### EndeavourOS-specific engineering notes
+
+- Use distribution-neutral Linux interfaces in application code. Do not shell out to `pacman` or assume Arch package names from runtime services.
+- Document optional host packages and NVIDIA driver prerequisites separately from the core Python install.
+- Detect the actual NVIDIA driver, `nvidia-smi`, NVENC availability in HandBrakeCLI, MakeMKV and optical devices at runtime.
+- For Docker, validate NVIDIA Container Toolkit configuration and explicit `/dev/sr*` device access; never assume that host GPU or optical drives are automatically visible in the container.
+- Keep udev permissions and optical-drive group membership least-privilege; do not recommend running the whole application as root as a convenience.
+- Keep the host's native install fully supported; Docker must not become a requirement to access GPU or drives.
+- Build a diagnostic/preflight command that reports missing tools, versions, GPU/encoder visibility, optical-drive visibility, mount paths and writable staging/library destinations without changing host configuration.
+
+### Updated first milestone
+
+Before changing the dashboard, implement and test a read-only Linux hardware/tool inventory on EndeavourOS. It should report capability and availability, not modify drivers, install packages, change permissions or tune the machine. Capture the existing dashboard at the same viewport/theme before adding the compact telemetry panel. Windows and Docker adapters follow behind the same normalized interface.
