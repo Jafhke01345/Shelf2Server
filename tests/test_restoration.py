@@ -10,7 +10,7 @@ from pathlib import Path
 
 from tests.helpers import AppCase
 from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,
-                                       _is_telecine_candidate, _run, probe_media)
+                                       _video2x_devices, _is_telecine_candidate, _run, probe_media)
 
 
 class RestorationHelpers(unittest.TestCase):
@@ -73,6 +73,16 @@ class RestorationHelpers(unittest.TestCase):
         listing = "0. AMD Radeon Graphics\n1. NVIDIA GeForce RTX 5090\n2. Intel Graphics"
         self.assertEqual(_nvidia_gpu_index(listing), "1")
         self.assertIsNone(_nvidia_gpu_index("0. AMD Radeon Graphics"))
+
+    def test_video2x_device_listing_preserves_indices_and_vendors(self):
+        devices = _video2x_devices(
+            "0. AMD Radeon Graphics\\n1. NVIDIA GeForce RTX 5090\\n2. Intel Graphics"
+        )
+        self.assertEqual([d["index"] for d in devices], ["0", "1", "2"])
+        self.assertEqual(devices[0]["vendor"], "AMD")
+        self.assertEqual(devices[1]["name"], "NVIDIA GeForce RTX 5090")
+        self.assertEqual(devices[1]["vendor"], "NVIDIA")
+        self.assertEqual(devices[2]["vendor"], "Intel")
 
     def test_nvenc_fallback_detects_driver_and_encoder_errors(self):
         self.assertTrue(_is_nvenc_error("Cannot load libnvidia-encode.so.1"))
