@@ -51,9 +51,9 @@ class DbTests(AppCase):
 
 
     def test_personal_and_archive_categories_are_separate_and_unpriced(self):
-        home = self.add("Family reunion", library_type="personal")
-        archive = self.add("Newsreel footage", library_type="archive")
-        retail = self.add("Commercial DVD", "123456789012")
+        home = self.add("Family reunion", "123456789012", library_type="personal")
+        archive = self.add("Newsreel footage", "123456789029", library_type="archive")
+        retail = self.add("Commercial DVD", "123456789036")
         self.assertEqual(home["include_in_value"], 0)
         self.assertEqual(archive["include_in_value"], 0)
         self.assertEqual(retail["include_in_value"], 1)
