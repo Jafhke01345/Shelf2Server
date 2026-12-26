@@ -74,8 +74,8 @@ class CompSniperPath(PriceCase):
 
 
     def test_personal_and_archive_items_are_never_sent_to_upc_pricing(self):
-        for category in ("personal", "archive"):
-            item = self.app.db.add_disc({"title": category, "upc": "123456789012", "library_type": category})
+        for category, upc in (("personal", "123456789012"), ("archive", "123456789029")):
+            item = self.app.db.add_disc({"title": category, "upc": upc, "library_type": category})
             with self.assertRaises(SourceError):
                 self.app.prices.refresh(item["id"])
         self.assertEqual(self.web.cs_calls, [])
