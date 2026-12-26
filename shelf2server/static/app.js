@@ -14,7 +14,7 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const c of kids.flat()) { if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(String(c))); }
   return e;
 };
-const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '' };
+const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '', viewToken: 0, restorationRender: null, restorationLive: null };
 try { S.muted = localStorage.getItem('muted') === '1'; } catch (e) {}
 
 /* ---------- appearance ---------- */
@@ -29,7 +29,7 @@ function setMuted(m) { S.muted = m; try { localStorage.setItem('muted', m ? '1' 
 
 /* ---------- API + feedback ---------- */
 async function api(path, { method = 'GET', body, raw, reauth } = {}) {
-  const opt = { method, headers: {}, credentials: 'same-origin' };
+  const opt = { method, headers: {}, credentials: 'same-origin', cache: 'no-store' };
   if (body !== undefined) { opt.headers['Content-Type'] = raw ? 'text/csv' : 'application/json'; opt.body = raw ? body : JSON.stringify(body); }
   else if (method !== 'GET') opt.headers['Content-Type'] = 'application/json';
   if (reauth) opt.headers['X-Reauth-Password'] = reauth;
@@ -151,7 +151,7 @@ async function boot() {
   const who = $('#who'); who.hidden = !(S.me && S.me.id); if (S.me) who.textContent = (S.me.display_name || S.me.username) + ' · ' + S.me.role;
   $('#signout').hidden = !(S.me && S.me.id);
 }
-function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
+function updateNav() { $('#nav-rip').hidden = false; $('#nav-restoration').hidden = false; $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
 $('#signout').addEventListener('click', guard(async () => { await api('/api/logout', { method: 'POST' }); showLogin(); }));
 /* Live updates: the server pushes a small state snapshot whenever something changes; polling stays as a fallback. */
 function live() {
@@ -161,6 +161,10 @@ function live() {
     let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
     const changed = JSON.stringify(d.scans) !== JSON.stringify(S.counts) || JSON.stringify(d.stats) !== JSON.stringify(S.stats);
     S.live = d; S.liveAt = Date.now();
+    if (JSON.stringify(d.restoration) !== JSON.stringify(S.restorationLive)) {
+      S.restorationLive = d.restoration;
+      if (S.restorationRender) S.restorationRender(d.restoration);
+    }
     if (changed) poll(true);
     if (d.autorip && d.autorip.last && d.autorip.last !== S.autoripLast) { if (S.autoripLast !== undefined) toast(d.autorip.last); S.autoripLast = d.autorip.last; }
   });
@@ -233,10 +237,12 @@ async function poll(now) {
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, restoration: viewRestoration, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
-  clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
+  S.viewToken += 1;
+  S.restorationRender = null;
+  clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); clearTimeout(S.restorationTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
   $('#view').replaceChildren();
@@ -345,6 +351,84 @@ function fillPresetSelect(sel, pr, current) {
 function presetHint(pr, name) { return (pr.popular.find(p => p.name === name) || {}).hint || ''; }
 
 /* ---------- RIP (MakeMKV + HandBrake) ---------- */
+async function viewRestoration() {
+  const viewToken = S.viewToken;
+  const st = await api('/api/restoration');
+  if (S.view !== 'restoration' || S.viewToken !== viewToken) return;
+  const source = h('input', { type: 'text', placeholder: '/path/to/Movies/Movie/Movie.mkv', autocomplete: 'off' });
+  const output = h('input', { type: 'text', placeholder: 'Optional output path (default: Movie.restored.mkv)', autocomplete: 'off' });
+  const profile = h('select', {}, Object.entries(st.profiles || {}).map(([key, p]) => h('option', { value: key }, p.label)));
+  const deint = h('select', {}, h('option', { value: 'auto' }, 'Automatic (DVD telecine candidate detection)'), h('option', { value: 'off' }, 'Keep original frame structure'), h('option', { value: 'force' }, 'Force deinterlace'));
+  const status = h('div', { class: 'job' });
+  const tools = h('p', { class: 'small muted' }, 'Checking FFmpeg, ffprobe and Video2X…');
+  let refreshBusy = false;
+  let keepPolling = true;
+  const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
+  const renderJob = j => {
+    if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
+    if (!j) {
+      status.replaceChildren(h('p', { class: 'muted' }, 'No restoration job yet.'));
+      return;
+    }
+    const active = activeStatuses.includes(j.status);
+    const pct = Number(j.percent);
+    const progress = h('progress', { class: 'restoration-progress', max: 100 });
+    if (Number.isFinite(pct) && (pct > 0 || j.status === 'done')) progress.value = Math.max(0, Math.min(100, pct));
+    const elapsed = Math.max(0, Number(j.elapsed_seconds) || (j.started_at ? Math.floor(Date.now() / 1000 - j.started_at) : 0));
+    const mins = Math.floor(elapsed / 60), secs = elapsed % 60;
+    const progressLabel = j.status === 'done' ? '100% complete' :
+      (Number.isFinite(pct) && pct > 0 ? Math.round(pct) + '%' : (active ? 'Processing · percentage unavailable' : 'Progress unavailable'));
+    status.replaceChildren(
+      h('div', {},
+        h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status),
+          h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
+        progress,
+        h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
+        j.error ? h('p', { class: 'small msg bad' }, j.error) : null,
+        j.output ? h('p', { class: 'small' }, j.output) : null,
+        active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
+  };
+  S.restorationRender = renderJob;
+  const refresh = async () => {
+    if (refreshBusy || S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
+    refreshBusy = true;
+    try {
+      const current = await api('/api/restoration');
+      if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
+      tools.textContent = 'FFmpeg: ' + (current.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (current.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (current.tools.video2x ? 'ready' : 'missing');
+      renderJob(current.job);
+    } catch (e) {
+      if (e.status === 401) keepPolling = false;
+      if (S.view === 'restoration' && S.viewToken === viewToken && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
+    } finally {
+      refreshBusy = false;
+      // A request from an older view must never cancel or replace the current view's timer.
+      if (S.viewToken === viewToken) {
+        clearTimeout(S.restorationTimer);
+        S.restorationTimer = null;
+        const streaming = S.es && S.liveAt && Date.now() - S.liveAt < 30000;
+        const delay = streaming ? 15000 : 2500;
+        if (keepPolling && S.view === 'restoration' && status.isConnected) {
+          S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, delay);
+        }
+      }
+    }
+  };
+  const start = guard(async () => {
+    if (!source.value.trim()) throw new Error('Enter the full path to a movie file inside the configured Movies library');
+    await api('/api/restoration/start', { method: 'POST', body: { source: source.value.trim(), output: output.value.trim() || null, profile: profile.value, deinterlace: deint.value } });
+    toast('Restoration started'); await refresh();
+  });
+  $('#view').append(h('h2', {}, 'Home Movie Upscaling'), h('p', { class: 'muted small' }, 'Upscale family recordings and personal videos. Other restoration engines and processing controls stay available here under the hood; this workflow never changes your source file.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Upscale a home movie'), h('label', {}, 'Source file path'), source,
+      h('label', {}, 'Output file path'), output, h('label', {}, 'Restoration profile'), profile,
+      h('label', {}, 'Interlacing'), deint, h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration'))),
+    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status));
+  renderJob(st.job);
+  await refresh();
+}
+
 async function viewRip() {
   const [st, dd, pr] = await Promise.all([api('/api/rip'), api('/api/discs?' + new URLSearchParams({ kind: 'movie', sort: 'title', order: 'asc', per: 200 })),
     api('/api/rip/presets').catch(() => ({ presets: [], popular: [] }))]);
@@ -605,7 +689,7 @@ function viewLibrary() {
   const sel = (key, opts) => { const s = h('select', {}, opts.map(([v, n]) => h('option', { value: v }, n))); s.value = L[key]; s.onchange = () => { L[key] = s.value; L.page = 1; load(); }; return s; };
   const bulk = h('div', { class: 'bulk', hidden: true });
   const table = h('div', { class: 'tablewrap' }), pager = h('div', { class: 'pager' }), info = h('span', { class: 'muted small' });
-  const flagSel = sel('flag', [['', 'Everything'], ['not_exported', 'Not exported yet'], ['exported', 'Exported'], ['not_in_jellyfin', 'Not in Jellyfin'], ['in_jellyfin', 'In Jellyfin'], ['no_match', 'No TMDB match'], ['scanned', 'Scanned discs'], ['not_ripped', 'Not yet ripped'], ['not_converted', 'Ripped, not converted'], ['needs_subs', 'Needs .en.srt subtitles'], ['has_subs', 'Has .en.srt subtitles'], ['ready', 'Ready in Jellyfin']]);
+  const flagSel = sel('flag', [['', 'Everything'], ['not_exported', 'Not exported yet'], ['exported', 'Exported'], ['not_in_jellyfin', 'Not in Jellyfin'], ['in_jellyfin', 'In Jellyfin'], ['no_match', 'No TMDB match'], ['scanned', 'Scanned discs'], ['not_ripped', 'Not yet ripped'], ['not_converted', 'Ripped, not converted'], ['needs_subs', 'Needs .en.srt subtitles'], ['has_subs', 'Has .en.srt subtitles'], ['ready', 'Ready in Jellyfin'], ['commercial', 'Commercial releases'], ['personal', 'Personal videos'], ['archive', 'Historical / archive footage']]);
   const pillBox = h('div', { class: 'fpills' });
   const drawPills = () => pillBox.replaceChildren(...[['', 'All'], ['not_ripped', 'Pending rip'], ['not_converted', 'Pending convert'], ['needs_subs', 'Pending subs'], ['ready', 'Ready in Jellyfin']].map(([f, n]) =>
     h('button', { type: 'button', class: 'fpill' + (L.flag === f ? ' on' : ''), onclick: () => { L.flag = f; L.page = 1; flagSel.value = f; drawPills(); load(); } }, n)));
@@ -779,12 +863,16 @@ function viewLibrary() {
     const tags = [x.tmdb_id ? h('span', { class: 'tag blue' }, 'TMDB-' + x.tmdb_id) : h('span', { class: 'tag warn' }, 'No match'),
       x.exported_at ? h('span', { class: 'tag ok' }, 'NFO ready') : h('span', { class: 'tag' }, 'No NFO')];
     if (x.kind === 'tv') tags.push(h('span', { class: 'tag' }, 'TV'));
+    if (x.library_type === 'personal') tags.push(h('span', { class: 'tag' }, 'Personal video'));
+    if (x.library_type === 'archive') tags.push(h('span', { class: 'tag' }, 'Archive footage'));
+    if (x.library_type === 'custom' && x.custom_category) tags.push(h('span', { class: 'tag' }, x.custom_category));
     else if (x.origin === 'jellyfin') tags.push(h('span', { class: 'tag' }, 'From Jellyfin'));
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
       if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
     if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
-    const price = x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
+    const price = !x.include_in_value ? h('div', { class: 'pprice none' }, 'Not valued')
+      : x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
       : (hasPrices() ? h('div', { class: 'pprice none' }, 'No price yet') : null);
     return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
       h('div', { class: 'pt' }, label(x)), price, h('div', { class: 'tags' }, tags),
@@ -799,10 +887,11 @@ function viewLibrary() {
     const cb = h('input', { type: 'checkbox', 'aria-label': 'Select ' + x.title, onchange: e => { e.target.checked ? L.sel.add(x.id) : L.sel.delete(x.id); load(); } });
     cb.checked = L.sel.has(x.id);
     return h('tr', {}, h('td', {}, cb), h('td', { class: 'thumb' }, poster(x.poster_url)),
-      h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null), h('div', { class: 'small muted mono' }, x.folder)),
+      h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null,
+        x.library_type === 'personal' ? h('span', { class: 'chip neutral' }, 'Home movie') : x.library_type === 'archive' ? h('span', { class: 'chip neutral' }, 'Archive') : x.library_type === 'custom' && x.custom_category ? h('span', { class: 'chip neutral' }, x.custom_category) : null), h('div', { class: 'small muted mono' }, x.folder)),
       h('td', { class: 'mono small' }, x.upc || '—'),
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
-      h('td', { class: 'small mono' }, x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
+      h('td', { class: 'small mono' }, !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
@@ -828,18 +917,26 @@ function editDisc(x, done) {
   const f = {};
   const field = (key, text, cls = '', tag = 'input') => { f[key] = h(tag, { value: x[key] == null ? '' : x[key], rows: tag === 'textarea' ? 4 : null }); if (tag === 'textarea') f[key].value = x[key] || ''; return h('div', { class: cls }, h('label', {}, text), f[key]); };
   f.kind = h('select', {}, h('option', { value: 'movie' }, 'Movie'), h('option', { value: 'tv' }, 'TV show')); f.kind.value = x.kind;
+  f.library_type = h('select', {}, h('option', { value: 'commercial' }, 'Commercial release (DVD / TV)'), h('option', { value: 'personal' }, 'Home movie / personal video'), h('option', { value: 'custom' }, 'My own category'));
+  f.custom_category = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. War footage, news archive, downloaded documentary', value: x.custom_category || '' });
+  f.library_type.value = x.library_type || 'commercial';
+  f.include_in_value = h('input', { type: 'checkbox' }); f.include_in_value.checked = x.include_in_value == null ? f.library_type.value === 'commercial' : !!x.include_in_value;
+  const categoryWrap = h('div', {}, h('label', {}, 'Your category name'), f.custom_category); categoryWrap.hidden = f.library_type.value !== 'custom';
+  f.library_type.addEventListener('change', () => { categoryWrap.hidden = f.library_type.value !== 'custom'; if (f.library_type.value !== 'commercial') f.include_in_value.checked = false; });
   const res = h('div', { class: 'cands' });
   const q = h('input', { class: 'grow', placeholder: 'Wrong match? Search TMDB', value: x.title || '' });
   const err = h('p', { class: 'msg bad', role: 'alert' });
   d.replaceChildren(h('h2', {}, isNew ? 'Add a disc' : 'Edit disc'),
     h('div', { class: 'grid2' }, field('title', 'Title', 'full'), field('year', 'Year'), h('div', {}, h('label', {}, 'Type'), f.kind),
       field('upc', 'UPC'), field('runtime', 'Runtime'), field('genres', 'Genres'), field('rating', 'Rating'), field('director', 'Director / Creator'), field('cast_names', 'Cast'),
-      field('plot', 'Plot', 'full', 'textarea'), field('notes', 'Notes', 'full')),
+      field('plot', 'Plot', 'full', 'textarea'), field('notes', 'Notes', 'full'),
+      h('div', {}, h('label', {}, 'Library category'), f.library_type), categoryWrap,
+      h('div', {}, h('label', {}, 'Collection value'), h('label', { class: 'checkline' }, f.include_in_value, ' Include in UPC-based collection valuation'))),
     isNew ? null : h('div', {}, h('label', {}, 'Re-match to a different TMDB title'), h('div', { class: 'row' }, q, h('button', { onclick: guard(async () => { const r = await api('/api/search?kind=' + x.kind + '&query=' + encodeURIComponent(q.value)); res.replaceChildren(...r.results.map(c => h('button', { class: 'cand', onclick: guard(async () => { await api('/api/discs/' + x.id + '/rematch', { method: 'POST', body: { tmdb_id: c.id } }); d.close(); toast('Re-matched', 'ok'); done(); }) }, poster(c.poster_url), h('span', { class: 't' }, label(c))))); }) }, 'Search')), res),
     err,
     h('div', { class: 'row sp', style: null }, h('div', {}, isNew ? null : h('button', { class: 'danger', onclick: guard(async () => { if (!await ask('Delete this disc from your library?', 'Delete', true)) return; await api('/api/discs/' + x.id, { method: 'DELETE' }); done(); }) }, 'Delete')),
       h('div', { class: 'row' }, h('button', { onclick: () => d.close() }, 'Cancel'), h('button', { class: 'primary', onclick: async () => {
-        const body = {}; for (const k of Object.keys(f)) body[k] = f[k].value;
+        const body = {}; for (const k of Object.keys(f)) body[k] = k === 'include_in_value' ? f[k].checked : f[k].value;
         try { await api(isNew ? '/api/discs' : '/api/discs/' + x.id, { method: isNew ? 'POST' : 'PUT', body }); d.close(); done(); } catch (e) { err.textContent = e.message; }
       } }, 'Save'))));
   d.onclose = null; d.showModal();
@@ -856,6 +953,7 @@ async function viewMovie(id) {
     d = x;
     const q = h('input', { class: 'grow', value: d.price_query || d.price_query_default, 'aria-label': 'Search words for prices', maxlength: 200 });
     const out = h('p', { class: 'msg', role: 'status' });
+    const canValue = !!d.include_in_value;
     const run = guard(async () => {
       out.textContent = 'Looking up prices…'; out.className = 'msg';
       try { draw(await api('/api/prices/refresh', { method: 'POST', body: { disc_id: d.id, query: q.value.trim() } })); toast('Price updated', 'ok'); }
@@ -863,10 +961,11 @@ async function viewMovie(id) {
     });
     const has = d.price_median != null;
     const facts = [['Year', d.year], ['Runtime', d.runtime], ['Rating', d.rating], ['Genres', d.genres], ['Director', d.director], ['Cast', d.cast_names], ['UPC', d.upc], ['TMDB', d.tmdb_id ? 'TMDB-' + d.tmdb_id : 'No match'], ['Folder', d.folder]].filter(f => f[1]);
-    const chips = [d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
+    const chips = [d.library_type === 'personal' ? 'Home movie' : d.library_type === 'archive' ? 'Archive footage' : d.library_type === 'custom' ? (d.custom_category || 'Custom category') : null, d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
     const stat = (k, v) => h('div', { class: 'pstat' }, h('span', { class: 'vlabel' }, k), h('b', {}, v));
     const comps = d.comps || [];
     const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Price'),
+      !canValue ? h('p', { class: 'muted' }, 'UPC pricing and collection valuation are turned off for this item. Edit details to opt it in.') : null,
       has ? h('div', {}, h('div', { class: 'pbig' }, h('b', {}, usd(d.price_median)), h('span', {}, d.price_kind === 'asking' ? ' median asking price' : ' median sold price')),
         h('div', { class: 'pstats' }, stat('Low', usd(d.price_low)), stat('Average', usd(d.price_mean)), stat('High', usd(d.price_high)), stat(d.price_kind === 'asking' ? 'Listings used' : 'Sales used', String(d.price_count))),
         h('p', { class: 'muted small' }, (d.price_source === 'compsniper' ? 'From completed eBay sales through CompSniper.' : 'From current eBay listings found by UPC. These are asking prices, not what copies actually sold for.') + ' Updated ' + when(d.price_at) + '. Extreme prices are left out of the numbers when there are enough listings.'))
@@ -875,8 +974,8 @@ async function viewMovie(id) {
       comps.length ? h('div', { class: 'tablewrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Price'), h('th', {}, d.price_kind === 'asking' ? 'Listing' : 'Sold'), h('th', {}, 'Condition'), h('th', {}, 'Title'), h('th'))),
         h('tbody', {}, comps.map(c => h('tr', {}, h('td', { class: 'mono' }, usd(c.price)), h('td', { class: 'small' }, d.price_kind === 'asking' ? '' : when(c.date)), h('td', { class: 'small' }, c.condition || ''), h('td', { class: 'small' }, c.title || ''),
           h('td', {}, /^https:\/\//.test(c.url || '') ? h('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)))))) : null,
-      h('label', {}, 'Search words'), h('div', { class: 'row' }, q, h('button', { class: 'primary', onclick: run }, has ? 'Search again' : 'Look up price')),
-      h('p', { class: 'muted small' }, 'Prices are matched by title words, so a special edition or box set can pull in the wrong sales. Change the words and search again to fix it. ' + (S.prices && (S.prices.compsniper || S.prices.ebay) ? '' : 'Add a CompSniper key or eBay keys in Settings first.')), out);
+      canValue ? h('label', {}, 'Search words') : null, canValue ? h('div', { class: 'row' }, q, h('button', { class: 'primary', onclick: run }, has ? 'Search again' : 'Look up price')) : null,
+      canValue ? h('p', { class: 'muted small' }, 'Prices are matched by title words and UPC; special editions or box sets can pull in the wrong sales. ' + (S.prices && (S.prices.compsniper || S.prices.ebay) ? '' : 'Add a CompSniper key or eBay keys in Settings first.')) : null, out);
     view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')),
       h('div', { class: 'card moviehead' }, h('div', { class: 'mposter' }, poster(d.poster_url)),
         h('div', { class: 'minfo' }, h('h2', {}, label(d)), chips.length ? h('div', { class: 'tags' }, chips.map(c => h('span', { class: 'tag ok' }, c))) : null,
@@ -1040,6 +1139,77 @@ async function viewSettings() {
     h('label', {}, 'How much to show'), modeSel,
     h('p', { class: 'muted small' }, 'Simple hides the extra tabs, buttons and settings you may never use. Nothing is lost: switch to Advanced any time.'),
     h('div', { class: 'row' }, h('button', { onclick: () => { location.hash = '#setup'; } }, 'Check my setup')));
+  const hardwareCard = (() => {
+    const gpuChoices = h('div', { class: 'hardware-grid', role: 'group', 'aria-label': 'AI upscaling GPU' });
+    const encoderChoices = h('div', { class: 'hardware-grid hardware-grid-compact', role: 'group', 'aria-label': 'Final video encoder' });
+    const detectNote = h('p', { class: 'msg muted', role: 'status' }, 'Checking available Vulkan devices…');
+    let devices = [];
+    const selectedGpu = c.restoration_gpu || 'auto';
+    const selectedEncoder = c.restoration_encoder || 'auto';
+    const choice = (host, title, detail, selected, action, disabled = false) => {
+      const b = h('button', { type: 'button', class: 'hardware-choice' + (selected ? ' selected' : '') + (disabled ? ' unavailable' : ''),
+        'aria-pressed': selected ? 'true' : 'false', disabled, onclick: action },
+        h('span', { class: 'hardware-choice-top' }, h('b', {}, title), selected ? h('span', { class: 'chip ok' }, 'Selected') : null),
+        h('span', { class: 'hardware-choice-detail' }, detail));
+      host.append(b);
+      return b;
+    };
+    const saveGpu = async value => {
+      await api('/api/config', { method: 'PUT', body: { restoration_gpu: value } });
+      c.restoration_gpu = value; toast('AI device preference saved', 'ok'); drawGpu();
+    };
+    const saveEncoder = async value => {
+      await api('/api/config', { method: 'PUT', body: { restoration_encoder: value } });
+      c.restoration_encoder = value; toast('Encoding preference saved', 'ok'); drawEncoder();
+    };
+    const drawGpu = () => {
+      gpuChoices.replaceChildren();
+      choice(gpuChoices, 'Auto-detect', 'Prefer NVIDIA when available; otherwise use the first compatible Vulkan device.', (c.restoration_gpu || 'auto') === 'auto', guard(() => saveGpu('auto')));
+      devices.forEach(d => choice(gpuChoices, d.vendor + ' · GPU ' + d.index, d.name,
+        String(c.restoration_gpu) === String(d.index), guard(() => saveGpu(String(d.index)))));
+      if (!devices.length) {
+        gpuChoices.append(h('div', { class: 'hardware-empty' }, h('b', {}, 'No Vulkan GPU detected'),
+          h('span', {}, 'Install or repair the Video2X Vulkan runtime, then run detection again.')));
+      }
+    };
+    const drawEncoder = () => {
+      encoderChoices.replaceChildren();
+      choice(encoderChoices, 'Automatic', 'Use NVIDIA NVENC when available; fall back to CPU x264 if needed.', (c.restoration_encoder || 'auto') === 'auto', guard(() => saveEncoder('auto')));
+      choice(encoderChoices, 'GPU · NVENC', 'Fast hardware video encoding on a supported NVIDIA GPU.', c.restoration_encoder === 'gpu', guard(() => saveEncoder('gpu')));
+      choice(encoderChoices, 'CPU · x264', 'Software encoding on the processor. Slower, with broad compatibility.', c.restoration_encoder === 'cpu', guard(() => saveEncoder('cpu')));
+    };
+    const detect = guard(async () => {
+      detectNote.textContent = 'Detecting Vulkan devices…';
+      try {
+        const r = await api('/api/restoration/devices');
+        devices = r.gpus || [];
+        detectNote.textContent = devices.length ? devices.length + ' compatible GPU' + (devices.length === 1 ? '' : 's') + ' detected · Video2X Vulkan' : (r.error || 'No compatible GPU detected.');
+        detectNote.className = 'msg ' + (devices.length ? 'ok' : 'muted');
+        drawGpu();
+      } catch (e) {
+        detectNote.textContent = 'Hardware detection failed: ' + e.message;
+        detectNote.className = 'msg bad';
+      }
+    });
+    drawGpu(); drawEncoder();
+    api('/api/restoration').then(r => {
+      devices = r.devices && r.devices.gpus || [];
+      detectNote.textContent = devices.length ? devices.length + ' compatible GPU' + (devices.length === 1 ? '' : 's') + ' detected · Video2X Vulkan' : ((r.devices && r.devices.error) || 'No compatible GPU detected yet.');
+      detectNote.className = 'msg ' + (devices.length ? 'ok' : 'muted');
+      drawGpu();
+    }).catch(() => { detectNote.textContent = 'Hardware status is unavailable until the server can be reached.'; });
+    return h('div', { class: 'card hardware-card' },
+      h('div', { class: 'row sp hardware-heading' }, h('div', {}, h('h2', {}, 'Processing hardware'),
+        h('p', { class: 'muted small' }, 'Choose where AI upscaling runs and how the finished video is encoded. These are separate stages.')),
+        h('button', { class: 'sm', type: 'button', onclick: detect }, 'Detect hardware')),
+      h('h3', {}, '01 / AI upscaling device'),
+      h('p', { class: 'muted small' }, 'Video2X uses a compatible Vulkan GPU for AI processing. CPU-only AI upscaling is not offered by this engine.'),
+      gpuChoices, detectNote,
+      h('div', { class: 'hardware-divider' }),
+      h('h3', {}, '02 / Final video encoding'),
+      h('p', { class: 'muted small' }, 'Choose automatic selection, dedicated GPU encoding, or CPU software encoding.'),
+      encoderChoices);
+  })();
   const extra = isAdmin() ? newSettingsCards(c, save) : {};
   const setupCode = S.setupTokenRequired && !c.password_set ? h('input', { placeholder: 'Setup code from the server console' }) : null;
   if (!isAdmin()) {
@@ -1055,6 +1225,7 @@ async function viewSettings() {
       h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { const was = S.muted; S.muted = false; beep('ok'); S.muted = was; if (was) toast('Sound is off. Tick the box to turn it on.'); } }, 'Play test sound')),
       h('p', { class: 'muted small' }, 'These two are saved in this browser only.')),
     ifaceCard,
+    hardwareCard,
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),

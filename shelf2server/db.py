@@ -151,6 +151,10 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_jobs_kind ON jobs(kind, id);
     """,
+    # Distinguish retail releases from personal/archive media and explicitly control collection valuation.
+    "ALTER TABLE discs ADD COLUMN library_type TEXT NOT NULL DEFAULT 'commercial';",
+    "ALTER TABLE discs ADD COLUMN include_in_value INTEGER NOT NULL DEFAULT 1;",
+    "ALTER TABLE discs ADD COLUMN custom_category TEXT NOT NULL DEFAULT '';",
 ]
 # Tables that belong to the running server rather than the library: a restore must never roll them back
 # (restoring an old backup must not delete accounts and leave the server open, or resurrect revoked tokens).
@@ -158,7 +162,7 @@ AUTH_TABLES = ("users", "sessions", "api_tokens", "audit")
 
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
-    "director", "cast_names", "plot", "poster_path", "notes",
+    "director", "cast_names", "plot", "poster_path", "notes", "library_type", "custom_category", "include_in_value",
 ]
 SORTS = {"price": "price_median", "title": "title COLLATE NOCASE", "year": "year", "created_at": "created_at",
          "runtime": "CAST(runtime AS INTEGER)", "upc": "upc"}
@@ -233,6 +237,15 @@ class Database:
                 v = (str(v).strip() or None) if v else None
             elif f == "kind":
                 v = "tv" if v == "tv" else "movie"
+            elif f == "library_type":
+                v = v if v in ("commercial", "personal", "archive", "custom") else "commercial"
+            elif f == "custom_category":
+                v = "" if v is None else str(v).strip()[:80]
+            elif f == "include_in_value":
+                if "include_in_value" not in data:
+                    v = 0 if data.get("library_type") in ("personal", "archive", "custom") else 1
+                else:
+                    v = 1 if str(v).lower() in ("1", "true", "yes", "on") else 0
             else:
                 v = "" if v is None else str(v).strip()
             d[f] = v
@@ -383,10 +396,17 @@ class Database:
             where.append("converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie'")
         elif flag == "has_subs":
             where.append("subs_at IS NOT NULL")
+        elif flag == "personal":
+            where.append("library_type='personal'")
+        elif flag == "archive":
+            where.append("library_type='archive'")
+        elif flag == "commercial":
+            where.append("library_type='commercial'")
         return ((" WHERE " + " AND ".join(where)) if where else ""), params
 
     def value_summary(self, q="", kind="", flag=""):
         clause, params = self._where(q, kind, flag)
+        clause += (" AND " if clause else " WHERE ") + "include_in_value=1"
         r = self._one("SELECT COUNT(*) AS n, SUM(price_median IS NOT NULL) AS priced, ROUND(SUM(price_median),2) AS total, "
                       "ROUND(SUM(price_low),2) AS low, ROUND(SUM(price_high),2) AS high, "
                       "SUM(price_median IS NOT NULL AND price_kind='asking') AS asking, MAX(price_at) AS updated FROM discs" + clause, params)
@@ -394,7 +414,7 @@ class Database:
                 "high": r["high"] or 0.0, "asking": int(r["asking"] or 0), "updated": r["updated"]}
 
     def priceable(self):
-        return self._all("SELECT id, title, price_at FROM discs ORDER BY id")
+        return self._all("SELECT id, title, price_at FROM discs WHERE include_in_value=1 ORDER BY id")
 
     def set_price(self, disc_id, stats, source, kind, comps, query, note):
         self._run("UPDATE discs SET price_median=?,price_mean=?,price_low=?,price_high=?,price_count=?,price_source=?,price_kind=?,"

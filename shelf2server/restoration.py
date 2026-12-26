@@ -1,0 +1,368 @@
+"""Optional, supervised AI video restoration for DVD, Blu-ray and UHD sources.
+
+The service is deliberately separate from optical ripping and HandBrake. It never
+modifies its source, uses per-job scratch space, validates tools and output, and
+publishes via an atomic rename only after ffprobe succeeds.
+"""
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from pathlib import Path
+
+log = logging.getLogger("shelf2server.restoration")
+ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating", "cancelling")
+PROFILES = {
+    "dvd_live_action": {"label": "DVD · Live action", "source": "dvd", "model": "realesrgan-plus", "scale": 4, "native": True},
+    "dvd_animation": {"label": "DVD · Animation", "source": "dvd", "model": "realesr-animevideov3", "scale": 2, "native": True},
+    "bluray_live_action": {"label": "Blu-ray · Live action", "source": "bluray", "model": "realesrgan-plus", "scale": 4},
+    "bluray_animation": {"label": "Blu-ray · Animation", "source": "bluray", "model": "realesr-animevideov3", "scale": 2},
+    "uhd_live_action": {"label": "UHD Blu-ray · Live action", "source": "uhd", "model": "", "scale": 1},
+    "uhd_animation": {"label": "UHD Blu-ray · Animation", "source": "uhd", "model": "", "scale": 1},
+    "conservative": {"label": "Conservative · No AI upscale", "source": "any", "model": "", "scale": 1},
+}
+
+
+class RestorationError(Exception):
+    pass
+
+
+def _which(name):
+    return shutil.which(name)
+
+
+def _run(args, timeout=30, cancel_event=None, process_callback=None):
+    """Run an argv command with bounded polling so long GPU/FFmpeg stages can be cancelled."""
+    try:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, stdin=subprocess.DEVNULL)
+    except OSError as exc:
+        raise RestorationError("Could not run %s: %s" % (args[0], exc))
+    if process_callback:
+        process_callback(p)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                try:
+                    p.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    out, err = p.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    out, err = p.communicate()
+                raise RestorationError("Restoration cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                p.kill()
+                p.communicate()
+                raise RestorationError("%s timed out after %d seconds" % (Path(args[0]).name, timeout))
+            try:
+                out, err = p.communicate(timeout=min(1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if p.returncode:
+            raise RestorationError("%s failed: %s" % (Path(args[0]).name, (err or out)[-1200:]))
+        return out
+    finally:
+        if process_callback:
+            process_callback(None)
+
+
+def probe_media(path, ffprobe="ffprobe"):
+    raw = _run([ffprobe, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)])
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise RestorationError("ffprobe returned invalid media information")
+    video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
+    if not video:
+        raise RestorationError("The selected file has no video stream")
+    def ratio(value):
+        try:
+            a, b = value.split("/", 1)
+            return float(a) / float(b) if float(b) else 0
+        except (ValueError, AttributeError, ZeroDivisionError):
+            return 0
+    rate = ratio(video.get("avg_frame_rate") or video.get("r_frame_rate"))
+    return {"width": int(video.get("width") or 0), "height": int(video.get("height") or 0),
+            "frame_rate": rate, "field_order": video.get("field_order") or "unknown",
+            "codec": video.get("codec_name") or "", "duration": float((data.get("format") or {}).get("duration") or 0),
+            "streams": len(data.get("streams", []))}
+
+
+def _is_telecine_candidate(info):
+    # A candidate only: field order and nominal fps cannot prove 3:2 cadence.
+    return info["height"] <= 576 and 28 <= info["frame_rate"] <= 31 and info["field_order"] not in ("progressive", "unknown")
+
+
+def _nvidia_gpu_index(output):
+    """Return the first enumerated NVIDIA Vulkan device index, if one is listed."""
+    for line in str(output or "").splitlines():
+        match = re.match(r"^\s*(\d+)\.\s*(.+)$", line)
+        if match and "nvidia" in match.group(2).lower():
+            return match.group(1)
+    return None
+
+
+def _video2x_devices(output):
+    """Parse Video2X's numbered Vulkan device listing without assuming a GPU vendor."""
+    devices = []
+    for line in str(output or "").splitlines():
+        match = re.match(r"^\s*(\d+)\.\s*(.+?)\s*$", line)
+        if match:
+            name = match.group(2)
+            lower = name.lower()
+            vendor = "NVIDIA" if "nvidia" in lower else "AMD" if any(x in lower for x in ("amd", "radeon")) else "Intel" if "intel" in lower else "Other"
+            devices.append({"index": match.group(1), "name": name, "vendor": vendor})
+    return devices
+
+
+def _is_nvenc_error(message):
+    """Recognize common FFmpeg/NVIDIA encoder initialization failures for CPU fallback."""
+    value = str(message or "").lower()
+    return any(token in value for token in (
+        "nvenc", "libnvidia-encode", "no capable devices found",
+        "cannot load libnvidia-encode", "nvidia encode",
+    ))
+
+
+class RestorationService:
+    """One supervised restoration at a time; queue state is process-local for this first increment."""
+    def __init__(self, app):
+        self.app = app
+        self.lock = threading.RLock()
+        self.job = None
+        self.history = []
+        self._thread = None
+        self._proc = None
+        self._cancel = threading.Event()
+        self._device_cache = {"checked_at": 0, "devices": [], "error": ""}
+        self.work_root = Path(app.data_dir) / "restoration"
+        self.work_root.mkdir(parents=True, exist_ok=True)
+
+    def tools(self):
+        return {"ffmpeg": _which("ffmpeg"), "ffprobe": _which("ffprobe"), "video2x": _which("video2x")}
+
+    def devices(self, refresh=False):
+        """Return cached Video2X Vulkan devices; discovery is explicit or at most once per minute."""
+        now = time.time()
+        if refresh or now - self._device_cache["checked_at"] > 60:
+            devices, error = [], ""
+            video2x = self.tools()["video2x"]
+            if video2x:
+                try:
+                    devices = _video2x_devices(_run([video2x, "--list-gpus"], timeout=30))
+                except RestorationError as exc:
+                    error = str(exc)
+            else:
+                error = "Video2X is not installed"
+            self._device_cache = {"checked_at": now, "devices": devices, "error": error}
+        return {"gpus": list(self._device_cache["devices"]), "error": self._device_cache["error"],
+                "checked_at": self._device_cache["checked_at"]}
+
+    def status(self):
+        with self.lock:
+            job = dict(self.job) if self.job else None
+            if job and job.get("started_at"):
+                # Expose live elapsed time even when Video2X cannot report a reliable percentage.
+                ended = job.get("finished_at") or time.time()
+                job["elapsed_seconds"] = max(0, int(ended - job["started_at"]))
+            config = getattr(self.app, "config", None)
+            hardware = {"gpu": config.get("restoration_gpu") if config else "auto",
+                        "encoder": config.get("restoration_encoder") if config else "auto"}
+            return {"tools": self.tools(), "profiles": PROFILES, "devices": self.devices(),
+                    "hardware": hardware, "job": job,
+                    "history": [dict(x) for x in self.history[-10:]][::-1]}
+
+    def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
+        if profile not in PROFILES:
+            raise RestorationError("Choose a supported restoration profile")
+        tools = self.tools()
+        if not tools["ffmpeg"] or not tools["ffprobe"]:
+            raise RestorationError("FFmpeg and ffprobe are required for restoration")
+        spec = PROFILES[profile]
+        if spec["model"] and not tools["video2x"]:
+            raise RestorationError("Video2X is not installed; install it or choose Conservative")
+        source = Path(source).expanduser().resolve()
+        if not source.is_file() or source.suffix.lower() not in (".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts"):
+            raise RestorationError("Choose an existing supported video file")
+        # Keep arbitrary paths out of this API: source must live under the configured movie library.
+        from .jellyfin import root_for
+        try:
+            root = root_for(self.app.config, "movie").resolve()
+            source.relative_to(root)
+        except (Exception, ValueError):
+            raise RestorationError("Restoration source must be inside the configured Movies library")
+        with self.lock:
+            if (self._thread and self._thread.is_alive()) or (self.job and self.job.get("status") in ACTIVE):
+                raise RestorationError("A restoration job is already running or stopping")
+            job_id = uuid.uuid4().hex
+            dest = Path(output).expanduser().resolve() if output else source.with_name(source.stem + ".restored.mkv")
+            if dest == source or dest.exists():
+                raise RestorationError("Output already exists; choose a new output name")
+            try:
+                dest.relative_to(root)
+            except ValueError:
+                raise RestorationError("Output must remain inside the configured Movies library")
+            self._cancel.clear()
+            self.job = {"id": job_id, "status": "starting", "stage": "queued", "percent": 0,
+                        "source": str(source), "output": str(dest), "profile": profile,
+                        "message": "Preparing restoration", "started_at": time.time()}
+            self._thread = threading.Thread(target=self._work, args=(dict(self.job), spec, deinterlace),
+                                            name="restoration-" + job_id[:8], daemon=True)
+            self._thread.start()
+            return dict(self.job)
+
+    def _update(self, **values):
+        with self.lock:
+            if self.job:
+                self.job.update(values)
+
+    def _set_process(self, process):
+        with self.lock:
+            self._proc = process
+
+    def _run_step(self, args, timeout=86400):
+        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process)
+
+    def _check_cancel(self):
+        if self._cancel.is_set() or self.app.stopping.is_set():
+            raise RestorationError("Restoration cancelled")
+
+    def _work(self, job, spec, deinterlace):
+        scratch = self.work_root / ("job-" + job["id"])
+        source, output = Path(job["source"]), Path(job["output"])
+        partial = output.with_name(output.name + ".partial.mkv")
+        try:
+            # Directory creation belongs inside the guarded worker path. A permission/disk error
+            # must transition the job to failed instead of leaving it stuck at "starting".
+            scratch.mkdir(parents=True, exist_ok=False)
+            self._update(status="probing", stage="probe", message="Inspecting source media")
+            info = probe_media(source)
+            self._check_cancel()
+            intermediate = source
+            if _is_telecine_candidate(info) and deinterlace == "auto":
+                self._update(status="preparing", stage="ivtc", message="Preparing DVD cadence correction")
+                intermediate = scratch / "progressive.mkv"
+                vf = "fieldmatch=order=auto:combmatch=full,yadif=deint=interlaced,decimate"
+                self._run_step([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0", "-vf", vf,
+                      "-an", "-sn", "-c:v", "libx264", "-preset", "fast", "-crf", "14", str(intermediate)], 86400)
+            elif deinterlace == "force":
+                self._update(status="preparing", stage="deinterlace", message="Deinterlacing source")
+                intermediate = scratch / "progressive.mkv"
+                self._run_step([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0",
+                      "-vf", "yadif=mode=send_frame:parity=auto:deint=interlaced",
+                      "-an", "-sn", "-c:v", "libx264", "-preset", "fast", "-crf", "14", str(intermediate)], 86400)
+            self._check_cancel()
+            upscaled = intermediate
+            if spec["model"]:
+                upscaled = scratch / "upscaled.mkv"
+                self._update(status="upscaling", stage="video2x", message="Detecting available Vulkan GPU")
+                # Video2X defaults to Vulkan device 0, which may be an integrated GPU.
+                # Prefer an NVIDIA device when present; otherwise retain Video2X's default selection.
+                gpu_args = []
+                selected_gpu = str(self.app.config.get("restoration_gpu") or "auto")
+                try:
+                    listing = self._run_step([self.tools()["video2x"], "--list-gpus"], 30)
+                    available = _video2x_devices(listing)
+                    if selected_gpu == "auto":
+                        preferred = _nvidia_gpu_index(listing)
+                        gpu_index = preferred if preferred is not None else (available[0]["index"] if available else None)
+                    else:
+                        gpu_index = selected_gpu if any(d["index"] == selected_gpu for d in available) else None
+                        if gpu_index is None:
+                            raise RestorationError("Selected Vulkan GPU %s is no longer available. Open Settings and detect hardware again." % selected_gpu)
+                    if gpu_index is not None:
+                        gpu_args = ["-g", gpu_index]
+                    elif selected_gpu != "auto":
+                        raise RestorationError("No Vulkan GPU was detected for the selected device")
+                except RestorationError as exc:
+                    if selected_gpu != "auto":
+                        raise
+                    log.warning("Could not enumerate Video2X GPUs; using its default device: %s", exc)
+                self._check_cancel()
+                self._update(message="Running Video2X · %s" % spec["model"])
+                # Video2X CLI is intentionally invoked as argv, never via a shell.
+                self._run_step([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
+                      "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"])] + gpu_args, 86400)
+            self._check_cancel()
+            self._update(status="encoding", stage="finalize", message="Encoding final MKV")
+            # Preserve source audio, subtitle streams, metadata and chapters; retain aspect ratio.
+            vf = "scale='min(1920,iw*2)':-2:flags=lanczos" if spec["source"] == "dvd" else "scale='min(3840,iw)':-2:flags=lanczos"
+            encode_args = [self.tools()["ffmpeg"], "-y", "-i", str(upscaled), "-i", str(source),
+                           "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map_metadata", "1",
+                           "-map_chapters", "1", "-vf", vf, "-c:a", "copy", "-c:s", "copy",
+                           "-max_muxing_queue_size", "4096"]
+            encoder = str(self.app.config.get("restoration_encoder") or "auto")
+            if encoder == "cpu":
+                self._update(message="Encoding on CPU · x264")
+                self._run_step(encode_args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(partial)], 86400)
+            else:
+                try:
+                    self._run_step(encode_args + ["-c:v", "h264_nvenc", "-cq", "18", str(partial)], 86400)
+                except RestorationError as exc:
+                    if self._cancel.is_set() or not _is_nvenc_error(str(exc)):
+                        raise
+                    try:
+                        partial.unlink()
+                    except OSError:
+                        pass
+                    self._update(message="NVENC unavailable; retrying with CPU x264")
+                    self._run_step(encode_args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(partial)], 86400)
+            self._check_cancel()
+            self._update(status="validating", stage="verify", message="Verifying completed file")
+            result = probe_media(partial)
+            if result["width"] < 640 or result["duration"] <= 0:
+                raise RestorationError("Output validation failed; original file was left untouched")
+            try:
+                # Same-directory hard-link publication is atomic and cannot overwrite an existing file.
+                os.link(str(partial), str(output))
+                partial.unlink()
+            except FileExistsError:
+                raise RestorationError("Output appeared while restoration was running; refusing to overwrite it")
+            self._update(status="done", stage="complete", percent=100, message="Restoration complete",
+                         finished_at=time.time(), output=str(output), media=result)
+        except Exception as exc:
+            status = "cancelled" if self._cancel.is_set() or "cancelled" in str(exc).lower() else "failed"
+            self._update(status=status, message=str(exc), error=str(exc), finished_at=time.time())
+            log.exception("restoration job %s failed", job["id"])
+            try:
+                partial.unlink()
+            except OSError:
+                pass
+        finally:
+            # Keep failed scratch for diagnosis; successful/cancelled work is safe to remove.
+            with self.lock:
+                snapshot = dict(self.job or {})
+                self.history.append(snapshot)
+                self.history = self.history[-20:]
+            if snapshot.get("status") in ("done", "cancelled"):
+                shutil.rmtree(scratch, ignore_errors=True)
+
+    def cancel(self):
+        self._cancel.set()
+        proc = self._proc
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                pass
+        with self.lock:
+            if self.job and self.job.get("status") in ACTIVE:
+                self.job.update(status="cancelling", message="Stopping restoration")
+        return True
+
+    def close(self):
+        self.cancel()
+        thread = self._thread
+        if thread and thread.is_alive():
+            thread.join(timeout=5)

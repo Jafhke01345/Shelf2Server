@@ -133,6 +133,18 @@ Movies only for now; TV discs with several episodes are planned.
 The current rip service runs one rip/encode job at a time, even if MakeMKV detects multiple optical drives. Multi-drive extraction with separate encode scheduling is a planned upgrade, not a current feature.
 The project operator has also verified the physical-disc ripping workflow on their own hardware. Automated tests still use stand-in MakeMKV and HandBrake executables; real-disc verification on one setup does not establish compatibility with every drive, disc format, operating system, or deployment. Please report hardware-specific issues.
 
+### Optional AI restoration (DVD, Blu-ray and UHD Blu-ray)
+
+The **Restore** page is an optional second-stage workflow for video files already in the configured Movies library. It does not replace MakeMKV or HandBrake, and it never edits or overwrites the source rip. DVD live-action restoration is the default profile; animation has a separate RealESRGAN model. Blu-ray and UHD Blu-ray have source-specific profiles, plus a conservative no-AI profile.
+
+- Install FFmpeg/ffprobe and Video2X 6.x on the host. Video2X's current CLI uses `-i`, `-o`, `-p realesrgan`, `-s`, and `--realesrgan-model`; GPU enumeration/selection is available with `--list-gpus` / `-g` ([Video2X command-line guide](https://docs.video2x.org/running/command-line.html)).
+- Choose a source file inside the configured Movies folder, a profile, and interlace handling. The automatic DVD path only treats low-resolution ~29.97fps interlaced material as an IVTC candidate; that is a heuristic, not proof of film cadence. Review results before batch use. Mixed/native-video material may need manual deinterlacing or no cadence conversion.
+- The final MKV maps source audio/subtitles, metadata and chapters, then validates the output before publishing it atomically. NVENC is attempted first; if FFmpeg reports an NVENC-specific failure, the worker retries with CPU x264. Other encode failures are reported rather than silently changing settings.
+- Scratch work lives in `data/restoration/job-<id>`. Failed work is retained for diagnosis; completed/cancelled scratch is removed. Source files are never deleted.
+- The worker is one job at a time and in-memory: it supports live cancellation of FFmpeg/Video2X subprocesses, retains failed scratch for diagnosis, and removes successful/cancelled scratch. Durable queues and automatic crash-resume are not yet implemented. Do not treat output-exists as proof of a completed job.
+
+Native EndeavourOS/Linux is the primary performance target. Docker remains supported, but Video2X GPU access requires host Vulkan drivers and appropriate GPU device/runtime passthrough. Windows/macOS support depends on compatible FFmpeg, Video2X and GPU backends; the optional feature is not yet verified on every OS/architecture. Test each profile with representative discs before unattended use.
+
 ### Hands-free: scan, insert, next
 
 Turn on **Rip automatically when a disc goes in** (Scan page or Settings). Then for each disc: scan the box, put the disc in, take it out when the tray opens. The disc is ripped for the movie you scanned last (within 30 minutes) or the next one in the queue, and if you insert first, it waits in the drive until you scan its barcode. When the movie lands, Jellyfin is told to scan its library so it shows up right away, and a notification (ntfy, Discord, Slack, Gotify or a webhook) can tell you to insert the next one. On Linux the drive is watched with a cheap ioctl that does not spin the disc; elsewhere MakeMKV is asked every few seconds.
@@ -199,6 +211,13 @@ This project is open about the services it relies on, because a product built on
 - **TMDB** is free for non-commercial use with attribution, and says a project is commercial if its primary purpose is to create revenue for its owner. Commercial use needs a separate license from TMDB ([FAQ](https://developer.themoviedb.org/docs/faq), [terms](https://www.themoviedb.org/api-terms-of-use)). The app already shows TMDB's required notice in its footer and Settings; if you sell it, get this sorted with TMDB first.
 - **UPCitemdb** free tier: 100 requests per day and 6 per minute, counted per IP address. Paid plans need a key and have higher limits ([plans](https://www.upcitemdb.com/wp/docs/main/plan), [terms](https://upcitemdb.com/terms)). Each user entering their own key is the simplest model. If you bundle a key you carry the cost and the limits.
 - Shelf2Server itself is MIT licensed (see `LICENSE`). That does not change the TMDB and UPCitemdb terms above.
+
+
+### Two main upscaling workflows and custom categories
+
+The main interface is organized around two workflows: **DVD Upscaling** (the existing disc scan, MakeMKV and HandBrake path) and **Home Movie Upscaling** (AI restoration for family recordings and personal video files). Supporting engines and advanced processing controls remain available behind these workflows rather than becoming separate top-level tools.
+
+Library entries can be marked as commercial releases or home movies. For anything else, choose **My own category** and enter a label such as “War footage”, “News archive” or “Downloaded documentary”. The custom label is saved with the item and shown in the Library. New home movies and custom-category items are excluded from UPC-based valuation by default. The **Include in UPC-based collection valuation** checkbox remains available as an explicit opt-in. Existing library entries are preserved; no items or source files are deleted.
 
 ## Development
 

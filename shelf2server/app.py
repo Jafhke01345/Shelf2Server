@@ -19,6 +19,7 @@ from .db import Database
 from .jellyfin import JellyfinClient, export_disc, root_for
 from .jfimport import JellyfinImport
 from .rip import RipService
+from .restoration import RestorationService
 from .scanner import ScanService
 from .audio import AudioService
 from .autorip import AutoRip
@@ -67,6 +68,7 @@ class App:
         self.limiter = RateLimiter(self.config.get("upc_min_interval"))
         self.scanner = ScanService(self)
         self.rip = RipService(self)
+        self.restoration = RestorationService(self)
         self.jfimport = JellyfinImport(self)
         self.subs = SubsService(self)
         self.audio = AudioService(self)
@@ -111,7 +113,7 @@ class App:
 
     def jobs_running(self):
         out = {}
-        for kind in ("rip", "subs", "audio", "tidy", "prices", "jfimport"):
+        for kind in ("rip", "subs", "audio", "tidy", "prices", "jfimport", "restoration"):
             svc = getattr(self, kind, None)
             try:
                 st = svc.status() if svc else None
@@ -119,7 +121,8 @@ class App:
                 st = None
             job = (st or {}).get("job") if isinstance(st, dict) and "job" in (st or {}) else st
             out[kind] = bool(isinstance(job, dict) and job.get("status") in ("starting", "scanning", "ripping", "encoding", "moving",
-                                                                              "subtitles", "running", "working", "matching", "applying"))
+                                                                              "subtitles", "running", "working", "matching", "applying",
+                                                                              "probing", "preparing", "upscaling", "validating", "cancelling"))
         return out
 
     def live_state(self):
@@ -132,7 +135,12 @@ class App:
                 with lock:
                     job = dict(job)
             return {k: job.get(k) for k in keys if k in job}
+        restoration = job_of(self.restoration, ("id", "status", "stage", "percent", "message", "profile",
+                                                     "started_at", "finished_at", "output", "error"))
+        if restoration and restoration.get("started_at"):
+            restoration["elapsed_seconds"] = max(0, int((restoration.get("finished_at") or time.time()) - restoration["started_at"]))
         return {"rip": job_of(self.rip, ("id", "status", "stage", "percent", "message", "disc_id", "disc_title", "mode")),
+                "restoration": restoration,
                 "subs": job_of(self.subs, ("status", "index", "total", "current")),
                 "audio": job_of(self.audio, ("status", "index", "total", "current")),
                 "prices": job_of(self.prices, ("status", "done", "total")),
@@ -159,6 +167,7 @@ class App:
     def close(self):
         self.stopping.set()
         self.rip.cancel()
+        self.restoration.close()
         self.subs.cancel()
         self.audio.cancel()
         self.tidy.cancel()

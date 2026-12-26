@@ -49,6 +49,28 @@ class DbTests(AppCase):
         s = self.app.db.stats()
         self.assertEqual((s["total"], s["exported"], s["in_jellyfin"], s["no_match"]), (2, 1, 1, 1))
 
+
+    def test_personal_and_archive_categories_are_separate_and_unpriced(self):
+        home = self.add("Family reunion", "123456789012", library_type="personal")
+        archive = self.add("Newsreel footage", "123456789029", library_type="archive")
+        retail = self.add("Commercial DVD", "123456789036")
+        self.assertEqual(home["include_in_value"], 0)
+        self.assertEqual(archive["include_in_value"], 0)
+        self.assertEqual(retail["include_in_value"], 1)
+        self.assertEqual(self.app.db.priceable(), [{"id": retail["id"], "title": "Commercial DVD", "price_at": None}])
+        self.assertEqual(self.app.db.list_discs(flag="personal")[1], 1)
+        self.assertEqual(self.app.db.list_discs(flag="archive")[1], 1)
+        self.assertEqual(self.app.db.value_summary()["discs"], 1)
+
+    def test_collection_value_checkbox_can_be_enabled_or_disabled(self):
+        home = self.add("Home movie", library_type="personal")
+        enabled = self.app.db.update_disc(home["id"], {"include_in_value": True})
+        self.assertEqual(enabled["include_in_value"], 1)
+        self.assertEqual(len(self.app.db.priceable()), 1)
+        disabled = self.app.db.update_disc(home["id"], {"include_in_value": False})
+        self.assertEqual(disabled["include_in_value"], 0)
+        self.assertEqual(self.app.db.priceable(), [])
+
     def test_bad_sort_is_ignored(self):
         self.add("A", "1")
         rows, _ = self.app.db.list_discs(sort="1; DROP TABLE discs", order="sideways")
