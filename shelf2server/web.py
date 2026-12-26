@@ -365,7 +365,7 @@ def jobs(h):
 @route("GET", "/api/hardware")
 def hardware(h):
     """Authenticated, best-effort host telemetry; unavailable sensors remain null/empty."""
-    h.send_json(h.app.hardware.snapshot(), headers={"Cache-Control": "no-store"})
+    h.send_json(h.app.hardware.snapshot())
 
 
 @route("GET", "/metrics", public=True)
