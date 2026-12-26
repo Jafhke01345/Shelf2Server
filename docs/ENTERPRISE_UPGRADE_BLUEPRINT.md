@@ -298,3 +298,65 @@ The owner recommends broad architecture support, both native and Docker installa
 ---
 
 **Recommendation:** Start with PR 0 and P1 hardware monitoring, then P2 hardware-aware HandBrake profiles. In parallel, design (but do not rush) the durable dual-queue model. Hardware monitoring is a contained feature that adds immediate value without changing the proven disc pipeline; queue redesign is the highest-impact architectural change and deserves a dedicated test and migration plan.
+
+
+## 10. Confirmed primary reference workstation: AORUS SUPREME 5 (AS5A7N9-5000)
+
+User-supplied specifications (verify at runtime before relying on them):
+
+| Component | Supplied specification | Engineering implication |
+|---|---|---|
+| OS | Windows 11 Home | First end-to-end validation platform |
+| CPU | AMD Ryzen 7 9800X3D, 8 cores | x86-64 / AMD64 reference; benchmark worker limits |
+| GPU | AORUS GeForce RTX 5090 MASTER, 32 GB GDDR7 | NVIDIA Blackwell-class; prioritize verified NVENC/NVDEC where supported |
+| RAM | 64 GB DDR5-5600 | Good headroom, but bound concurrency and memory |
+| Motherboard | GIGABYTE X870E AORUS PRO | AM5 / PCIe 5.0 platform |
+| Storage | 2 TB Gen5 NVMe SSD | Candidate staging volume; not necessarily library storage |
+| PSU/cooling | 1000 W ATX 3.1; 360 mm AIO | Monitor trustworthy sensors only; never change BIOS, fan curves or power limits |
+| Network | Wi-Fi 7 / 2.5 GbE | Prefer wired LAN for large transfers where available |
+
+### Reference-host priorities
+
+1. Validate Windows 11 x64 first, while keeping Windows-specific APIs out of core services.
+2. Detect HandBrakeCLI version and enumerate actual encoders. Offer NVENC only when the installed driver, HandBrake build and codec/profile expose a working encoder.
+3. Use a short, temporary, non-destructive capability probe. GPU model alone does not prove a usable encoder.
+4. NVIDIA telemetry: optional NVML binding first, bounded `nvidia-smi` fallback. If unavailable, show telemetry as unavailable without disabling encoding.
+5. Use the Ryzen CPU as software-encode fallback and for CPU-bound filters/audio/subtitles. Benchmark actual media before choosing concurrent encode limits.
+6. Use NVMe for staging only when configured and preflight space passes. Preserve source MKVs until final output verification succeeds.
+7. Do not automatically overclock, undervolt, alter BIOS, fan curves or power limits.
+
+### Cross-platform architecture strategy
+
+The AORUS PC is the reference benchmark host, not the only supported architecture.
+
+- **Core:** platform-neutral Python and SQLite; no mandatory vendor SDKs.
+- **Windows x64:** native deployment first; NVIDIA telemetry and HandBrake/MakeMKV capability detection.
+- **Linux x86-64:** native and Docker first-class; document NVIDIA Container Toolkit/device passthrough; Intel/AMD telemetry and VAAPI only when available.
+- **macOS:** support only workflows whose optical-drive, MakeMKV and HandBrake dependencies are actually available. Detect Apple Silicon ARM64 and Intel x86-64 separately. Do not promise NVIDIA acceleration on modern macOS.
+- **Docker:** distinguish container metrics from host metrics. Never report cgroup-limited CPU/RAM as whole-host utilization. Hardware telemetry requires explicit host integration and least-privilege device access.
+- **CPU architectures:** x86-64/AMD64 first; ARM64 where dependencies and media tools are available. No feature-parity claim without CI and physical hardware validation.
+
+### Performance policy
+
+- Initially one active extraction per physical drive, subject to drive/tool stability.
+- Decouple extraction and encoding so a verified extraction can release the optical drive.
+- Start with one encode worker on the reference host. Benchmark software encode, NVENC, mixed workloads and simultaneous extraction before raising concurrency.
+- Offer quality/balanced/speed profiles; retain the existing known-good software profile.
+- Never silently lower quality, bitrate, resolution, audio or subtitle settings to improve throughput.
+- Measure end-to-end throughput and output integrity, not GPU utilization alone.
+- Show temperatures/thermal throttling only when trustworthy sensors exist; warn rather than control cooling.
+
+### Runtime facts still to verify
+
+The supplied description does not establish actual free disk space, filesystem, optical drive models/interfaces, BIOS settings, installed NVIDIA driver, HandBrake or MakeMKV versions, Docker Desktop/WSL2 configuration, or whether the drives are passed through to containers. Detect or ask before depending on these details.
+
+## 11. Updated delivery recommendation
+
+1. Capture the live Shelf2Server UI and record a successful DVD/Blu-ray workflow on Windows 11.
+2. Add read-only hardware inventory and telemetry adapters, starting with Windows CPU/RAM/filesystem and NVIDIA GPU metrics.
+3. Add HandBrake capability reporting and an opt-in verified NVENC profile while preserving the current software profile.
+4. Benchmark representative DVD, Blu-ray and UHD workflows with stream-integrity checks. UHD depends on the actual optical drive, firmware, MakeMKV support and disc compatibility; an RTX 5090 does not solve optical-drive or disc-access requirements.
+5. Port adapter contracts to Linux and Docker, then macOS/ARM64 where the media toolchain permits.
+6. Increase concurrency and add multi-drive extraction only after repeatable benchmarks and fault-injection tests.
+
+Interpret “peak performance across architectures” as the best verified configuration per host, not one universal setting or a promise of identical capability on every OS/GPU combination.
