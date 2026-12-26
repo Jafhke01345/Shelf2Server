@@ -15,7 +15,7 @@ import uuid
 from pathlib import Path
 
 log = logging.getLogger("shelf2server.restoration")
-ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating")
+ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating", "cancelling")
 PROFILES = {
     "dvd_live_action": {"label": "DVD · Live action", "source": "dvd", "model": "realesrgan-x4plus", "scale": 2, "native": True},
     "dvd_animation": {"label": "DVD · Animation", "source": "dvd", "model": "realesr-animevideov3", "scale": 2, "native": True},
@@ -35,15 +35,42 @@ def _which(name):
     return shutil.which(name)
 
 
-def _run(args, timeout=30):
+def _run(args, timeout=30, cancel_event=None, process_callback=None):
+    """Run an argv command with bounded polling so long GPU/FFmpeg stages can be cancelled."""
     try:
-        p = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.SubprocessError) as exc:
+        p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, stdin=subprocess.DEVNULL)
+    except OSError as exc:
         raise RestorationError("Could not run %s: %s" % (args[0], exc))
-    if p.returncode:
-        raise RestorationError("%s failed: %s" % (Path(args[0]).name, (p.stderr or p.stdout)[-1200:]))
-    return p.stdout
+    if process_callback:
+        process_callback(p)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                p.terminate()
+                try:
+                    out, err = p.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    out, err = p.communicate()
+                raise RestorationError("Restoration cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                p.kill()
+                p.communicate()
+                raise RestorationError("%s timed out after %d seconds" % (Path(args[0]).name, timeout))
+            try:
+                out, err = p.communicate(timeout=min(1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+        if p.returncode:
+            raise RestorationError("%s failed: %s" % (Path(args[0]).name, (err or out)[-1200:]))
+        return out
+    finally:
+        if process_callback:
+            process_callback(None)
 
 
 def probe_media(path, ffprobe="ffprobe"):
@@ -115,8 +142,8 @@ class RestorationService:
         except (Exception, ValueError):
             raise RestorationError("Restoration source must be inside the configured Movies library")
         with self.lock:
-            if self.job and self.job.get("status") in ACTIVE:
-                raise RestorationError("A restoration job is already running")
+            if (self._thread and self._thread.is_alive()) or (self.job and self.job.get("status") in ACTIVE):
+                raise RestorationError("A restoration job is already running or stopping")
             job_id = uuid.uuid4().hex
             dest = Path(output).expanduser().resolve() if output else source.with_name(source.stem + ".restored.mkv")
             if dest == source or dest.exists():
@@ -139,6 +166,13 @@ class RestorationService:
             if self.job:
                 self.job.update(values)
 
+    def _set_process(self, process):
+        with self.lock:
+            self._proc = process
+
+    def _run_step(self, args, timeout=86400):
+        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process)
+
     def _check_cancel(self):
         if self._cancel.is_set() or self.app.stopping.is_set():
             raise RestorationError("Restoration cancelled")
@@ -157,7 +191,7 @@ class RestorationService:
                 self._update(status="preparing", stage="ivtc", message="Preparing DVD cadence correction")
                 intermediate = scratch / "progressive.mkv"
                 vf = "fieldmatch=order=auto:combmatch=full,yadif=deint=interlaced,decimate"
-                _run([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0", "-vf", vf,
+                self._run_step([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0", "-vf", vf,
                       "-an", "-sn", "-c:v", "libx264", "-preset", "fast", "-crf", "14", str(intermediate)], 86400)
             elif deinterlace == "force":
                 self._update(status="preparing", stage="deinterlace", message="Deinterlacing source")
@@ -171,22 +205,35 @@ class RestorationService:
                 upscaled = scratch / "upscaled.mkv"
                 self._update(status="upscaling", stage="video2x", message="Running Video2X · %s" % spec["model"])
                 # Video2X CLI is intentionally invoked as argv, never via a shell.
-                _run([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
+                self._run_step([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
                       "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"])], 86400)
             self._check_cancel()
             self._update(status="encoding", stage="finalize", message="Encoding final MKV")
             # Preserve source audio, subtitle streams, metadata and chapters; retain aspect ratio.
             vf = "scale='min(1920,iw*2)':-2:flags=lanczos" if spec["source"] == "dvd" else "scale='min(3840,iw)':-2:flags=lanczos"
-            _run([self.tools()["ffmpeg"], "-y", "-i", str(upscaled), "-i", str(source),
-                  "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map_metadata", "1",
-                  "-map_chapters", "1", "-vf", vf, "-c:v", "h264_nvenc", "-cq", "18",
-                  "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096", str(partial)], 86400)
+            encode_args = [self.tools()["ffmpeg"], "-y", "-i", str(upscaled), "-i", str(source),
+                           "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map_metadata", "1",
+                           "-map_chapters", "1", "-vf", vf, "-c:a", "copy", "-c:s", "copy",
+                           "-max_muxing_queue_size", "4096"]
+            try:
+                self._run_step(encode_args + ["-c:v", "h264_nvenc", "-cq", "18", str(partial)], 86400)
+            except RestorationError as exc:
+                if self._cancel.is_set() or "nvenc" not in str(exc).lower():
+                    raise
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
+                self._update(message="NVENC unavailable; retrying with CPU x264")
+                self._run_step(encode_args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(partial)], 86400)
             self._check_cancel()
             self._update(status="validating", stage="verify", message="Verifying completed file")
             result = probe_media(partial)
             if result["width"] < 640 or result["duration"] <= 0:
                 raise RestorationError("Output validation failed; original file was left untouched")
-            os.replace(str(partial), str(output))
+            if output.exists():
+                raise RestorationError("Output appeared while restoration was running; refusing to overwrite it")
+            os.rename(str(partial), str(output))
             self._update(status="done", stage="complete", percent=100, message="Restoration complete",
                          finished_at=time.time(), output=str(output), media=result)
         except Exception as exc:
