@@ -1,0 +1,272 @@
+# Shelf2Server 2.x → 3.x Upgrade Blueprint
+
+**Status:** Proposal only — no application code or production branch changes  
+**Baseline:** `main` at `b6301a81c37b24846ba11126d998334bb002ca5d`  
+**Prepared:** 2026-12-25
+
+This plan is based on inspection of the current source tree, including the Python services, SQLite schema/migrations, HTTP routes, browser UI, tests, metrics, Docker packaging and existing roadmap. It is deliberately additive: preserve the working physical-disc → MakeMKV → HandBrake → Jellyfin workflow and the current Shelf2Server visual identity.
+
+## 1. Product direction
+
+Shelf2Server remains a **local-first physical-media ripping and processing station**. The machine attached to the optical drive performs the actual disc access, MakeMKV extraction and HandBrake encoding. Network clients are useful for collection browsing, scan review, job visibility and administration, but must not imply that a remote phone or browser can operate a disc drive it cannot physically access.
+
+The primary product promise remains:
+
+1. Insert a disc (or use the existing hands-free flow).
+2. Identify the correct title safely.
+3. Extract the source with MakeMKV.
+4. Encode/remux with HandBrake according to explicit settings.
+5. Preserve recoverable source data on failures.
+6. Deliver correctly named media and metadata to Jellyfin.
+
+New features must improve that loop, not distract from it.
+
+## 2. Current implementation inventory
+
+The following capabilities already exist in the inspected `main` branch and should be extended rather than recreated:
+
+| Area | Existing implementation | Planning implication |
+|---|---|---|
+| Physical ripping | `rip.py`, MakeMKV orchestration, progress, cancellation, staging, conversion retry and original-MKV retention options | Treat as protected core; preserve its failure semantics |
+| Hands-free workflow | `autorip.py`, drive-state detection, waiting disc, scan association, auto-eject flow | Extend carefully; separate per-drive state from global state |
+| Barcode/catalog | `scanner.py`, `sources.py`, `matcher.py`, review workflow | Keep confidence-based matching and human review |
+| Jellyfin | `jellyfin.py`, `jfimport.py`, NFO/export/import paths | Add TV/edition support without breaking current movie paths |
+| Audio/subtitles | `audio.py`, `subs.py` | Reuse existing service patterns and test fixtures |
+| Library maintenance | `tidy.py`, `cleaning.py`, `prices.py` | Add inventory/history through existing DB conventions |
+| Persistence | SQLite in `db.py`, explicit schema migrations | Add durable job records before adding queue complexity |
+| Backups | `backup.py`, retention and off-site support | Extend recovery tests for new job state |
+| Security | `auth.py`, `oidc.py`, role-based access, sessions, MFA, audit and path/host controls | Build on existing authorization model |
+| Observability | `metrics.py`, Prometheus `/metrics`, health/readiness routes, SSE live state | Add hardware telemetry as a distinct, optional layer |
+| Deployment | Dockerfile, Compose, Helm deployment, CI and enterprise tests | Preserve simple native install; document hardware-specific container passthrough |
+| Frontend | Vanilla JS in `static/app.js`, CSS variables in `static/style.css`, theme.js, dark/light/system themes | No framework rewrite or visual redesign |
+
+### Verified gaps and constraints
+
+- `metrics.py` currently exposes application metrics (HTTP counts/latency, library/scan state, collection value and running jobs). It does not currently collect host CPU, RAM, GPU, temperatures or per-volume capacity.
+- `rip.py` currently has a single active rip/encode job guard; `tests/test_rip.py` explicitly tests that only one job runs at a time.
+- The existing autorip queue is an in-memory list. It is not the same as a durable, independently persisted rip queue.
+- The rip test suite explicitly verifies that TV ripping is not yet supported.
+- The existing roadmap already proposes separate rip/encode queues, TV/box-set support, TheDiscDB, multiple drives, hardware encoding, extras, multiple versions, Blu-ray/UHD, forced subtitles, read-error recovery and disc IDs without UPC.
+- The Dockerfile documents optical-drive passthrough as optional and platform-dependent. Container deployments need explicit device and permissions configuration.
+- The app has zero mandatory Python runtime dependencies today. Keep optional telemetry and hardware integrations optional; do not make a heavyweight monitoring dependency mandatory for a basic rip station.
+- Existing UI already supports dark, light and system themes. Preserve all three, while using the dark theme and its existing visual language as the default visual reference.
+
+## 3. Non-negotiable visual preservation contract
+
+**The current Shelf2Server interface is the design system. Do not replace it.**
+
+Existing dark-theme tokens in `static/style.css` include the navy surfaces, cyan accent, subtle grid background, 12px radius, cyan glow, and existing semantic success/warning/error colors. Continue using CSS custom properties such as `--bg`, `--panel`, `--panel2`, `--line`, `--tx`, `--mut`, `--ac`, `--ok`, `--warn`, `--bad` and `--r`. Do not introduce a second palette or hard-code a competing visual language.
+
+Preserve:
+- Current header, brand mark, navigation, dashboard hierarchy and page structure.
+- Existing typography, compact technical labels, card/panel treatment, borders, spacing, radii, grid background and restrained glow.
+- Existing status colors and meanings.
+- Responsive behavior and dark/light/system theme support.
+- Existing interactions, terminology and navigation unless an explicit usability bug requires a narrowly scoped fix.
+
+New hardware tiles should use the existing tile component conventions and semantic CSS variables. Graphs should be small, restrained sparklines or compact history panels, not oversized analytics charts. Advanced detail belongs behind a disclosure or a dedicated detail view. Do not turn the dashboard into a wall of gauges.
+
+### Visual QA gates
+
+1. Capture fresh screenshots from the user's actual running version before UI work: dashboard, scan/review, ripping, library, settings/admin, plus narrow mobile and desktop widths.
+2. Store approved baseline screenshots outside production runtime data and record viewport, theme and test fixture state.
+3. For each UI PR, compare before/after screenshots at the same viewport and theme.
+4. Reject accidental layout shifts, palette drift, altered typography, navigation changes or card-density changes.
+5. New widgets must look native to the existing dashboard. No feature may require a global redesign.
+
+Repository screenshot PNGs are useful historical references, but fresh captures from the running installation are the authoritative baseline.
+
+## 4. Prioritized implementation roadmap
+
+Effort estimates are relative (S/M/L/XL), not calendar promises. Each phase should be its own reviewable pull request or small series of PRs.
+
+### P0 — Protect the proven ripping workflow (M)
+
+- Establish a reproducible baseline: run the complete existing test suite and CI; record current results before code changes.
+- Add end-to-end regression fixtures for disc detection → MakeMKV → staged MKV → HandBrake → final library placement → Jellyfin metadata.
+- Add interruption tests at every boundary: before MakeMKV, during extraction, after extraction, during encode, after encode and during final move.
+- Verify that cancellation, power-loss simulation and restart never delete the only good source copy.
+- Formalize job state transitions and idempotency: retrying a stage must not create duplicate final media or corrupt an existing file.
+- Add structured job correlation IDs across logs, status APIs, audit events and notifications.
+
+**Acceptance:** all existing tests pass; failure/retry behavior remains unchanged; a simulated process restart cannot silently lose a completed rip or overwrite an existing movie.
+
+### P1 — Hardware monitoring and diagnostics (M)
+
+Add an optional host telemetry service with a small normalized schema and platform adapters.
+
+Initial metrics:
+- CPU utilization and load average where available.
+- RAM total/used/available and swap.
+- Filesystem free/total/used for configured staging and library volumes.
+- Per-job process CPU and memory where available.
+- Optical-drive presence and current operation state, without repeatedly spinning up the disc.
+- GPU utilization, memory, temperature and encoder utilization only when the platform exposes reliable data.
+- Sensor availability and last sample time, so unsupported readings are shown as unavailable, never fabricated as zero.
+
+GPU adapter strategy:
+- NVIDIA: prefer NVML via an optional binding when installed; allow a carefully bounded `nvidia-smi` fallback.
+- Intel: expose supported telemetry through available platform tooling; do not assume every Intel iGPU exposes a portable utilization API.
+- AMD: use supported OS/vendor interfaces where available; do not promise equivalent telemetry on every OS.
+- Windows, Linux and macOS: capability detection with graceful degradation.
+
+Security and reliability:
+- No arbitrary shell strings; subprocess calls use argument arrays, strict timeouts and known executable paths.
+- Never expose raw environment variables, command lines containing secrets or host filesystem paths to ordinary users.
+- Sampling is bounded (e.g. 2–5 second UI refresh with slower history persistence); no tight polling loops.
+- Metrics endpoint remains admin-only by default and must not leak hardware serials or sensitive host details.
+
+UI: add a compact “SYSTEM” row or collapsible system-health card using the current tile styles. Show CPU, memory, GPU (only if available) and storage. Keep temperature and per-device detail in an expanded view. Respect dark/light/system tokens.
+
+**Acceptance:** telemetry works when optional libraries/tools are absent; no metrics are invented; unsupported GPU shows “Not available”; monitoring does not block ripping or materially consume CPU.
+
+### P2 — Hardware-aware HandBrake encoding (L)
+
+- Detect encoder capabilities from the installed HandBrakeCLI version and actual encoder availability, not just GPU brand.
+- Probe NVIDIA NVENC, Intel QSV and AMD/VAAPI paths where HandBrake supports them on that OS/build.
+- Separate “detected” from “usable”: perform a short non-destructive encode capability check before enabling a hardware profile.
+- Preserve the existing software presets as the known-good fallback.
+- Add user-selectable profiles: best compatibility, balanced, faster hardware encode and custom advanced settings.
+- Show selected encoder, source/target resolution, estimated output size only when defensible, and whether hardware or software encoding is active.
+- Never silently switch encoder or quality settings. Make fallback visible and record it in job history.
+- Support per-job override and a safe default in Settings.
+- Add optional GPU telemetry during encoding, tied to the actual HandBrake process.
+
+Important: “GPU acceleration” is not one universal switch. Hardware decode, hardware encode and video filters vary by GPU, driver, OS, HandBrake build and codec. Expose only combinations verified on the host.
+
+**Acceptance:** known-good software encode remains available; hardware encode is opt-in until tested; unsupported combinations are hidden or disabled with an explanation; output is playable and metadata/audio/subtitle behavior remains correct.
+
+### P3 — Durable dual-queue and multi-drive architecture (L/XL)
+
+- Persist extraction jobs and encode jobs separately in SQLite.
+- On successful MakeMKV completion, safely enqueue the staged MKV for encoding and release the optical drive so the next disc can be inserted.
+- Use explicit queue/job tables, state transitions, retry counters, timestamps, lease/heartbeat fields and error summaries.
+- On restart, reconcile stale “running” leases and resume only from safe checkpoints. Do not re-run a destructive stage automatically if its output is ambiguous.
+- Add one extraction worker per detected drive, with a configurable global encode concurrency limit based on CPU/GPU capability.
+- Use SQLite WAL and a busy timeout only after validating backup/restore and concurrency behavior.
+- Add fair scheduling, pause/resume, cancel, retry and priority controls.
+- Prevent two workers from writing the same destination; reserve destination paths transactionally.
+- Keep original MKVs until final encode verification succeeds, according to the user's retention setting.
+
+**Acceptance:** multiple drives can rip independently; encode queue survives restart; no duplicate destination writes; cancellation and retries are deterministic; one busy encoder cannot block disc extraction unnecessarily.
+
+### P4 — Media format and collection expansion (L)
+
+- TV series and box sets: identify episodes by runtime and disc structure; ask for season/disc mapping when uncertain; create Jellyfin-compatible season paths and episode naming.
+- Blu-ray and UHD: detect BDMV structures, support MakeMKV title discovery, PGS subtitle handling and resolution-aware presets. Validate optical drive passthrough and host tooling.
+- Multiple editions/versions: distinguish theatrical, extended and director's cuts without treating them as duplicates.
+- Extras: map bonus features into Jellyfin-supported extras folders with user review when identification confidence is low.
+- Forced subtitles: preserve forced flags and create clearly named sidecar files only when conversion is reliable.
+- Disc identity without UPC: content-derived identifiers and volume-label fallback, with collision-safe matching and manual confirmation.
+- Read-error recovery: classify errors, offer conservative retry/lower-speed options only when supported by the drive/tool, and maintain a problem-disc queue.
+
+**Acceptance:** movie-only workflows remain unchanged; TV/Blu-ray paths are opt-in until fully tested; ambiguous title/episode/extra mappings always require review.
+
+### P5 — Storage, integrity and collection management (M)
+
+- Storage dashboard for configured staging, media and backup volumes, with reserved-space estimates and low-space warnings.
+- Capacity forecasting based on actual recent encode output, not generic bitrate assumptions.
+- Preflight space checks for both staging and final destination.
+- Optional checksum verification for staged and final outputs; record algorithm and checksum in job history.
+- Duplicate detection using normalized metadata plus file fingerprints; never delete automatically.
+- Physical inventory: barcode, format, edition, condition, storage location, owned physical copy vs digital file, and rip/encode history.
+- Wanted/missing view, per-title history and optional overnight encode windows.
+- Multiple destinations and explicit routing rules; avoid silently moving existing files.
+
+**Acceptance:** all destructive cleanup is opt-in, reversible where practical, logged and protected by confirmation.
+
+### P6 — Enterprise operations and security (M)
+
+- Health/readiness/liveness endpoints with documented semantics.
+- JSON structured logs with request ID, user ID (non-secret), job ID, stage and duration.
+- Metrics for queue depth/age, stage duration, retry/failure counts, encoder selection, disk-space thresholds and hardware telemetry availability.
+- Alerting integrations for failed jobs, stuck queues, low disk, backup failure and host thermal warnings; rate-limit notifications.
+- Granular permissions separating catalog review, disc operation, library maintenance, settings, user administration and audit access.
+- API token scopes, expiry, revocation and last-used metadata.
+- OIDC claim validation hardening, including audience/authorized-party handling where applicable, issuer and nonce/state protections, clock-skew policy and regression tests.
+- Backup/restore drills, migration rollback strategy and disaster-recovery documentation.
+- Dependency and container image scanning, SBOM generation, signed release artifacts and reproducible release notes.
+- Retention controls for audit and job history; privacy-conscious log redaction.
+
+**Acceptance:** operational features do not make a home install harder; enterprise controls are optional and default-safe; no secret or sensitive host detail appears in logs or metrics.
+
+### P7 — Multi-station orchestration (XL, optional long-term)
+
+A central dashboard may monitor multiple independent Shelf2Server stations, but each station remains responsible for its own optical drives, MakeMKV, HandBrake and local staging.
+
+- Authenticated station registration with revocable credentials.
+- Heartbeat and capability reporting.
+- Central read-only fleet status and job visibility.
+- Explicit job dispatch only to a station with the required drive/media/tool capabilities.
+- No shared writable SQLite database over a network filesystem.
+- Per-station queues and local recovery remain authoritative.
+
+This is a separate optional architecture, not a prerequisite for improving a single-machine installation.
+
+## 5. Enterprise-level ideas beyond the earlier suggestions
+
+These are worthwhile differentiators, ranked below core ripping reliability:
+
+1. **Job provenance ledger:** immutable record of source disc identity, tool versions, exact encoder, preset, command options (redacted), timestamps, checksums and final destination.
+2. **Reproducible media profiles:** export/import named encoding profiles and bind them to codec/resolution/source rules.
+3. **Preflight compatibility report:** before ripping, report available drive, MakeMKV, HandBrake, encoders, write permissions, staging capacity and Jellyfin connectivity.
+4. **Media quality verification:** verify container readability, expected streams, duration sanity, file size and optional checksum after each stage.
+5. **Safe maintenance mode:** pause new jobs, let active jobs finish or checkpoint, then perform DB migration/backup/upgrade.
+6. **Release rollback:** retain previous application version and document schema compatibility so upgrades can be reversed safely.
+7. **Station capability profiles:** identify host OS, drives, codecs, encoders, storage and tool versions to explain why a feature is or is not available.
+8. **Audit-friendly operator history:** who scanned, approved a match, started/cancelled a rip, changed an encode profile or moved a file.
+9. **Read-only remote mode:** network users can browse library and monitor jobs without being granted physical drive or destructive-operation permissions.
+10. **Operational service levels:** track queue wait, rip duration, encode duration, failure rate and backup recency to help diagnose bottlenecks.
+
+## 6. Architecture guardrails
+
+- Keep the application local-first and dependency-light.
+- Prefer standard library and optional adapters; do not make psutil, NVML or a vendor SDK mandatory.
+- Keep all durable job state in SQLite migrations; do not use in-memory lists as the only source of truth for work that must survive a restart.
+- Do not put long-running hardware probes or media processes in HTTP request handlers.
+- Preserve subprocess safety: argument arrays, bounded timeouts, controlled environment, known binaries and cancellation.
+- Keep the current single-machine install simple. Docker/Helm are deployment options, not requirements for core functionality.
+- Avoid network-shared SQLite and avoid premature PostgreSQL conversion. Revisit PostgreSQL only if measured concurrency/availability requirements justify it.
+- Treat filesystem paths, media metadata, NFO contents, external API responses and user-supplied HandBrake options as untrusted input.
+- Keep security-sensitive routes role-protected and add tests for every new route.
+
+## 7. Suggested delivery sequence
+
+| PR | Scope | Risk | Release gate |
+|---|---|---|---|
+| 0 | Baseline CI/test report, job-state map, UI screenshots | Low | Existing suite green; visual baselines approved |
+| 1 | Hardware telemetry service + admin API + compact dashboard card | Medium | Platform tests, graceful degradation, visual comparison |
+| 2 | HandBrake capability detection and opt-in hardware profiles | High | Real encode matrix on target hardware; software fallback verified |
+| 3 | Durable rip/encode queue schema and restart reconciliation | High | Fault-injection and restart tests |
+| 4 | Multi-drive extraction workers and bounded encoders | High | Concurrent physical-drive soak test |
+| 5 | TV/box-set support | High | Real-disc fixtures and Jellyfin library validation |
+| 6 | Blu-ray/UHD support | High | Real BDMV discs, PGS/audio/subtitle checks |
+| 7 | Storage/integrity/inventory | Medium | Non-destructive behavior and migration tests |
+| 8 | Enterprise observability/security/release hardening | Medium | Security regression suite and deployment docs |
+| 9 | Optional multi-station management | Very high | Separate architecture review and threat model |
+
+## 8. Questions to resolve before implementation
+
+These materially affect the hardware and workflow design; do not guess:
+
+1. What operating system hosts the optical drive and Shelf2Server most of the time (Windows, Linux, macOS)?
+2. What CPU and GPU are in that machine, including GPU model(s)?
+3. Is the current install native, Docker, or both?
+4. Which optical formats should be first-class: DVD only, DVD + Blu-ray, or UHD Blu-ray too?
+5. For hardware encoding, should the default remain the current software preset until the user explicitly opts into a verified hardware profile? **Recommendation: yes.**
+6. Should multi-drive support be a priority now, or should we first ship hardware monitoring and verified hardware encoding for the existing single-drive workflow?
+
+## 9. Definition of done for every upgrade
+
+- Existing tests pass and new tests cover the new behavior.
+- Physical ripping and current HandBrake output remain regression-tested.
+- No migration loses user data; backup/restore tests cover schema changes.
+- No feature silently deletes, overwrites or moves existing media.
+- UI changes pass screenshot comparison in dark, light and system themes at desktop and mobile widths.
+- New hardware features degrade gracefully when unsupported.
+- Documentation covers configuration, permissions, rollback and troubleshooting.
+- Changes land on a feature branch and are delivered as reviewable pull requests; `main` is not modified directly.
+
+---
+
+**Recommendation:** Start with PR 0 and P1 hardware monitoring, then P2 hardware-aware HandBrake profiles. In parallel, design (but do not rush) the durable dual-queue model. Hardware monitoring is a contained feature that adds immediate value without changing the proven disc pipeline; queue redesign is the highest-impact architectural change and deserves a dedicated test and migration plan.
