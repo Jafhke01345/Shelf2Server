@@ -466,8 +466,14 @@ async function viewDashboard() {
       const items = [metric('CPU', cpu == null ? 'Unavailable' : Math.round(cpu) + '%',
         (d.system.logical_cpu_count || '—') + ' logical cores'),
         metric('RAM', mem.percent == null ? 'Unavailable' : Math.round(mem.percent) + '%',
-          mem.total_bytes ? (mem.used_bytes / 1073741824).toFixed(1) + ' / ' + (mem.total_bytes / 1073741824).toFixed(1) + ' GB' : '')];
-      (d.gpus || []).forEach(g => items.push(metric('GPU', g.name || 'NVIDIA', g.utilization_percent == null ? 'utilization unavailable' : Math.round(g.utilization_percent) + '%')));
+          mem.total_bytes && mem.used_bytes != null ? (mem.used_bytes / 1073741824).toFixed(1) + ' / ' + (mem.total_bytes / 1073741824).toFixed(1) + ' GB' : '')];
+      (d.gpus || []).forEach(g => {
+        const detail = [];
+        if (g.utilization_percent != null) detail.push(Math.round(g.utilization_percent) + '% load');
+        if (g.temperature_c != null) detail.push(Math.round(g.temperature_c) + '°C');
+        if (g.memory_used_mb != null && g.memory_total_mb != null) detail.push((g.memory_used_mb / 1024).toFixed(1) + ' / ' + (g.memory_total_mb / 1024).toFixed(1) + ' GB VRAM');
+        items.push(metric('GPU', g.name || 'NVIDIA', detail.join(' · ') || 'telemetry unavailable'));
+      });
       system.replaceChildren(...items);
       systemNote.textContent = (d.system.system || 'Host') + ' · ' + (d.system.machine || 'architecture unavailable') +
         (d.temperatures && d.temperatures.length ? ' · ' + d.temperatures.length + ' temperature sensor(s)' : ' · temperature sensors unavailable');
