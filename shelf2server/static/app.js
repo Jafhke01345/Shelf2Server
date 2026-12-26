@@ -837,7 +837,7 @@ function viewLibrary() {
     cb.checked = L.sel.has(x.id);
     return h('tr', {}, h('td', {}, cb), h('td', { class: 'thumb' }, poster(x.poster_url)),
       h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null,
-        x.library_type === 'personal' ? h('span', { class: 'chip neutral' }, 'Personal') : x.library_type === 'archive' ? h('span', { class: 'chip neutral' }, 'Archive') : null), h('div', { class: 'small muted mono' }, x.folder)),
+        x.library_type === 'personal' ? h('span', { class: 'chip neutral' }, 'Home movie') : x.library_type === 'archive' ? h('span', { class: 'chip neutral' }, 'Archive') : x.library_type === 'custom' && x.custom_category ? h('span', { class: 'chip neutral' }, x.custom_category) : null), h('div', { class: 'small muted mono' }, x.folder)),
       h('td', { class: 'mono small' }, x.upc || '—'),
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
       h('td', { class: 'small mono' }, !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
