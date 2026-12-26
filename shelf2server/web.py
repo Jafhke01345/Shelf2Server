@@ -31,6 +31,7 @@ from .oidc import OidcError
 from .portability import export_csv, import_csv
 from .prices import FRESH_DAYS, default_query
 from .rip import RipError
+from .restoration import RestorationError
 from . import setup
 from .audio import AudioError
 from .tidy import TidyError
@@ -362,6 +363,33 @@ def jobs(h):
 
 
 # ---------------------------------------------------------------- monitoring
+@route("GET", "/api/restoration")
+def restoration_status(h):
+    h.send_json(h.app.restoration.status())
+
+
+@route("POST", "/api/restoration/start")
+def restoration_start(h):
+    body = h.json()
+    try:
+        job = h.app.restoration.start(str(body.get("source") or ""),
+                                      str(body.get("profile") or "dvd_live_action"),
+                                      str(body.get("deinterlace") or "auto"),
+                                      body.get("output") or None)
+    except RestorationError as exc:
+        raise HttpError(400, str(exc))
+    h.audit_target = job.get("source", "")
+    h.audit_detail = "profile=%s" % job.get("profile")
+    h.send_json({"job": job}, 202)
+
+
+@route("POST", "/api/restoration/cancel")
+def restoration_cancel(h):
+    h.json()
+    h.app.restoration.cancel()
+    h.send_json({"ok": True})
+
+
 @route("GET", "/api/hardware")
 def hardware(h):
     """Authenticated, best-effort host telemetry; unavailable sensors remain null/empty."""
