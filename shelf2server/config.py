@@ -41,6 +41,8 @@ DEFAULTS = {
     "ui_mode": "",              # "simple" or "advanced"; blank = choose on first start
     "setup_done": False,        # the first-run setup guide has been closed
     "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH
+    "restoration_gpu": "auto", # Video2X Vulkan device index, or auto-detect
+    "restoration_encoder": "auto", # auto, cpu (x264), or gpu (NVENC)
     "audio_norm_enabled": True,  # show the Normalize audio step; it only ever runs when you ask
     "compsniper_key": "",       # eBay sold prices (CompSniper): each person uses their own key
     "ebay_app_id": "",          # eBay Browse API fallback (current asking prices by UPC)
