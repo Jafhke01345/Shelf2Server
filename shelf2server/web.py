@@ -368,6 +368,11 @@ def restoration_status(h):
     h.send_json(h.app.restoration.status())
 
 
+@route("GET", "/api/restoration/devices")
+def restoration_devices(h):
+    h.send_json(h.app.restoration.devices(refresh=True))
+
+
 @route("POST", "/api/restoration/start")
 def restoration_start(h):
     body = h.json()
@@ -474,6 +479,12 @@ def put_config(h):
             changes[key] = ""
     if changes.get("ui_mode") not in (None, "simple", "advanced"):
         changes.pop("ui_mode")
+    if changes.get("restoration_gpu") is not None:
+        gpu = str(changes["restoration_gpu"])
+        if gpu != "auto" and not gpu.isdigit():
+            raise HttpError(400, "Choose Auto-detect or a listed GPU")
+    if changes.get("restoration_encoder") not in (None, "auto", "cpu", "gpu"):
+        raise HttpError(400, "Choose Auto, CPU or GPU encoding")
     if changes.get("oidc_default_role") not in (None, "") + ROLES:
         raise HttpError(400, "Unknown role for SSO users")
     # Programs the server runs, folders it writes into, sign-in and backup targets: validated, admin only,
