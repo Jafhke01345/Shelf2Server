@@ -233,10 +233,10 @@ async function poll(now) {
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, restoration: viewRestoration, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
-  clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
+  clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); clearTimeout(S.restorationTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
   $('#view').replaceChildren();
@@ -345,6 +345,39 @@ function fillPresetSelect(sel, pr, current) {
 function presetHint(pr, name) { return (pr.popular.find(p => p.name === name) || {}).hint || ''; }
 
 /* ---------- RIP (MakeMKV + HandBrake) ---------- */
+async function viewRestoration() {
+  const st = await api('/api/restoration');
+  if (S.view !== 'restoration') return;
+  const source = h('input', { type: 'text', placeholder: '/path/to/Movies/Movie/Movie.mkv', autocomplete: 'off' });
+  const output = h('input', { type: 'text', placeholder: 'Optional output path (default: Movie.restored.mkv)', autocomplete: 'off' });
+  const profile = h('select', {}, Object.entries(st.profiles || {}).map(([key, p]) => h('option', { value: key }, p.label)));
+  const deint = h('select', {}, h('option', { value: 'auto' }, 'Automatic (DVD telecine candidate detection)'), h('option', { value: 'off' }, 'Keep original frame structure'), h('option', { value: 'force' }, 'Force deinterlace'));
+  const status = h('div', { class: 'job' });
+  const tools = h('p', { class: 'small muted' }, 'Checking FFmpeg, ffprobe and Video2X…');
+  const refresh = async () => {
+    const s = await api('/api/restoration');
+    tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
+    const j = s.job;
+    status.replaceChildren(j ? h('div', {}, h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status), h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
+      h('p', { class: 'small muted' }, (j.stage || '') + ' · ' + (j.percent || 0) + '%'),
+      j.output ? h('p', { class: 'small' }, j.output) : null,
+      ['starting','probing','preparing','upscaling','encoding','validating','cancelling'].includes(j.status) ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); }) }, 'Cancel job') : null) : h('p', { class: 'muted' }, 'No restoration job yet.'));
+    if (j && ['starting','probing','preparing','upscaling','encoding','validating','cancelling'].includes(j.status) && S.view === 'restoration') S.restorationTimer = setTimeout(refresh, 2500);
+  };
+  const start = guard(async () => {
+    if (!source.value.trim()) throw new Error('Enter the full path to a movie file inside the configured Movies library');
+    await api('/api/restoration/start', { method: 'POST', body: { source: source.value.trim(), output: output.value.trim() || null, profile: profile.value, deinterlace: deint.value } });
+    toast('Restoration started'); await refresh();
+  });
+  $('#view').append(h('h2', {}, 'Restoration'), h('p', { class: 'muted small' }, 'Optional AI restoration for DVD, Blu-ray and UHD Blu-ray files already in your Movies library. It never changes the source rip or the standard HandBrake workflow.'),
+    h('div', { class: 'card' }, h('h2', {}, 'New restoration'), h('label', {}, 'Source file path'), source,
+      h('label', {}, 'Output file path'), output, h('label', {}, 'Restoration profile'), profile,
+      h('label', {}, 'Interlacing'), deint, h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
+      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration'))),
+    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status));
+  await refresh();
+}
+
 async function viewRip() {
   const [st, dd, pr] = await Promise.all([api('/api/rip'), api('/api/discs?' + new URLSearchParams({ kind: 'movie', sort: 'title', order: 'asc', per: 200 })),
     api('/api/rip/presets').catch(() => ({ presets: [], popular: [] }))]);
