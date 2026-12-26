@@ -113,6 +113,19 @@ def _nvidia_gpu_index(output):
     return None
 
 
+def _video2x_devices(output):
+    """Parse Video2X's numbered Vulkan device listing without assuming a GPU vendor."""
+    devices = []
+    for line in str(output or "").splitlines():
+        match = re.match(r"^\s*(\d+)\.\s*(.+?)\s*$", line)
+        if match:
+            name = match.group(2)
+            lower = name.lower()
+            vendor = "NVIDIA" if "nvidia" in lower else "AMD" if any(x in lower for x in ("amd", "radeon")) else "Intel" if "intel" in lower else "Other"
+            devices.append({"index": match.group(1), "name": name, "vendor": vendor})
+    return devices
+
+
 def _is_nvenc_error(message):
     """Recognize common FFmpeg/NVIDIA encoder initialization failures for CPU fallback."""
     value = str(message or "").lower()
@@ -132,11 +145,29 @@ class RestorationService:
         self._thread = None
         self._proc = None
         self._cancel = threading.Event()
+        self._device_cache = {"checked_at": 0, "devices": [], "error": ""}
         self.work_root = Path(app.data_dir) / "restoration"
         self.work_root.mkdir(parents=True, exist_ok=True)
 
     def tools(self):
         return {"ffmpeg": _which("ffmpeg"), "ffprobe": _which("ffprobe"), "video2x": _which("video2x")}
+
+    def devices(self, refresh=False):
+        """Return cached Video2X Vulkan devices; discovery is explicit or at most once per minute."""
+        now = time.time()
+        if refresh or now - self._device_cache["checked_at"] > 60:
+            devices, error = [], ""
+            video2x = self.tools()["video2x"]
+            if video2x:
+                try:
+                    devices = _video2x_devices(_run([video2x, "--list-gpus"], timeout=30))
+                except RestorationError as exc:
+                    error = str(exc)
+            else:
+                error = "Video2X is not installed"
+            self._device_cache = {"checked_at": now, "devices": devices, "error": error}
+        return {"gpus": list(self._device_cache["devices"]), "error": self._device_cache["error"],
+                "checked_at": self._device_cache["checked_at"]}
 
     def status(self):
         with self.lock:
@@ -145,8 +176,10 @@ class RestorationService:
                 # Expose live elapsed time even when Video2X cannot report a reliable percentage.
                 ended = job.get("finished_at") or time.time()
                 job["elapsed_seconds"] = max(0, int(ended - job["started_at"]))
-            return {"tools": self.tools(), "profiles": PROFILES, "job": job,
-                    "history": [dict(x) for x in self.history[-10:]][::-1]}
+            return {"tools": self.tools(), "profiles": PROFILES, "devices": self.devices(),
+                    "hardware": {"gpu": self.app.config.get("restoration_gpu"),
+                                 "encoder": self.app.config.get("restoration_encoder")},
+                    "job": job, "history": [dict(x) for x in self.history[-10:]][::-1]}
 
     def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
         if profile not in PROFILES:
@@ -235,12 +268,24 @@ class RestorationService:
                 # Video2X defaults to Vulkan device 0, which may be an integrated GPU.
                 # Prefer an NVIDIA device when present; otherwise retain Video2X's default selection.
                 gpu_args = []
+                selected_gpu = str(self.app.config.get("restoration_gpu") or "auto")
                 try:
                     listing = self._run_step([self.tools()["video2x"], "--list-gpus"], 30)
-                    gpu_index = _nvidia_gpu_index(listing)
+                    available = _video2x_devices(listing)
+                    if selected_gpu == "auto":
+                        preferred = _nvidia_gpu_index(listing)
+                        gpu_index = preferred if preferred is not None else (available[0]["index"] if available else None)
+                    else:
+                        gpu_index = selected_gpu if any(d["index"] == selected_gpu for d in available) else None
+                        if gpu_index is None:
+                            raise RestorationError("Selected Vulkan GPU %s is no longer available. Open Settings and detect hardware again." % selected_gpu)
                     if gpu_index is not None:
                         gpu_args = ["-g", gpu_index]
+                    elif selected_gpu != "auto":
+                        raise RestorationError("No Vulkan GPU was detected for the selected device")
                 except RestorationError as exc:
+                    if selected_gpu != "auto":
+                        raise
                     log.warning("Could not enumerate Video2X GPUs; using its default device: %s", exc)
                 self._check_cancel()
                 self._update(message="Running Video2X · %s" % spec["model"])
@@ -255,17 +300,22 @@ class RestorationService:
                            "-map", "0:v:0", "-map", "1:a?", "-map", "1:s?", "-map_metadata", "1",
                            "-map_chapters", "1", "-vf", vf, "-c:a", "copy", "-c:s", "copy",
                            "-max_muxing_queue_size", "4096"]
-            try:
-                self._run_step(encode_args + ["-c:v", "h264_nvenc", "-cq", "18", str(partial)], 86400)
-            except RestorationError as exc:
-                if self._cancel.is_set() or not _is_nvenc_error(str(exc)):
-                    raise
-                try:
-                    partial.unlink()
-                except OSError:
-                    pass
-                self._update(message="NVENC unavailable; retrying with CPU x264")
+            encoder = str(self.app.config.get("restoration_encoder") or "auto")
+            if encoder == "cpu":
+                self._update(message="Encoding on CPU · x264")
                 self._run_step(encode_args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(partial)], 86400)
+            else:
+                try:
+                    self._run_step(encode_args + ["-c:v", "h264_nvenc", "-cq", "18", str(partial)], 86400)
+                except RestorationError as exc:
+                    if self._cancel.is_set() or not _is_nvenc_error(str(exc)):
+                        raise
+                    try:
+                        partial.unlink()
+                    except OSError:
+                        pass
+                    self._update(message="NVENC unavailable; retrying with CPU x264")
+                    self._run_step(encode_args + ["-c:v", "libx264", "-preset", "fast", "-crf", "18", str(partial)], 86400)
             self._check_cancel()
             self._update(status="validating", stage="verify", message="Verifying completed file")
             result = probe_media(partial)
