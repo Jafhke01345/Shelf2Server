@@ -358,11 +358,11 @@ async function viewRestoration() {
   let keepPolling = true;
   const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
   const refresh = async () => {
-    if (refreshBusy || S.view !== 'restoration') return;
+    if (refreshBusy || S.view !== 'restoration' || !status.isConnected) return;
     refreshBusy = true;
     try {
       const s = await api('/api/restoration');
-      if (S.view !== 'restoration') return;
+      if (S.view !== 'restoration' || !status.isConnected) return;
       tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
       const j = s.job;
       if (!j) {
@@ -388,12 +388,12 @@ async function viewRestoration() {
       }
     } catch (e) {
       if (e.status === 401) keepPolling = false;
-      if (S.view === 'restoration') status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
+      if (S.view === 'restoration' && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
     } finally {
       refreshBusy = false;
       clearTimeout(S.restorationTimer);
       S.restorationTimer = null;
-      if (keepPolling && S.view === 'restoration') {
+      if (keepPolling && S.view === 'restoration' && status.isConnected) {
         S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
       }
     }
