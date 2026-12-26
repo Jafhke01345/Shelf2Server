@@ -196,7 +196,7 @@ class RestorationService:
             elif deinterlace == "force":
                 self._update(status="preparing", stage="deinterlace", message="Deinterlacing source")
                 intermediate = scratch / "progressive.mkv"
-                _run([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0",
+                self._run_step([self.tools()["ffmpeg"], "-y", "-i", str(source), "-map", "0:v:0",
                       "-vf", "yadif=mode=send_frame:parity=auto:deint=interlaced",
                       "-an", "-sn", "-c:v", "libx264", "-preset", "fast", "-crf", "14", str(intermediate)], 86400)
             self._check_cancel()
