@@ -121,8 +121,12 @@ class RestorationService:
 
     def status(self):
         with self.lock:
-            return {"tools": self.tools(), "profiles": PROFILES,
-                    "job": dict(self.job) if self.job else None,
+            job = dict(self.job) if self.job else None
+            if job and job.get("started_at"):
+                # Expose live elapsed time even when Video2X cannot report a reliable percentage.
+                ended = job.get("finished_at") or time.time()
+                job["elapsed_seconds"] = max(0, int(ended - job["started_at"]))
+            return {"tools": self.tools(), "profiles": PROFILES, "job": job,
                     "history": [dict(x) for x in self.history[-10:]][::-1]}
 
     def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
@@ -182,10 +186,12 @@ class RestorationService:
 
     def _work(self, job, spec, deinterlace):
         scratch = self.work_root / ("job-" + job["id"])
-        scratch.mkdir(parents=True, exist_ok=False)
         source, output = Path(job["source"]), Path(job["output"])
         partial = output.with_name(output.name + ".partial.mkv")
         try:
+            # Directory creation belongs inside the guarded worker path. A permission/disk error
+            # must transition the job to failed instead of leaving it stuck at "starting".
+            scratch.mkdir(parents=True, exist_ok=False)
             self._update(status="probing", stage="probe", message="Inspecting source media")
             info = probe_media(source)
             self._check_cancel()
