@@ -176,10 +176,12 @@ class RestorationService:
                 # Expose live elapsed time even when Video2X cannot report a reliable percentage.
                 ended = job.get("finished_at") or time.time()
                 job["elapsed_seconds"] = max(0, int(ended - job["started_at"]))
+            config = getattr(self.app, "config", None)
+            hardware = {"gpu": config.get("restoration_gpu") if config else "auto",
+                        "encoder": config.get("restoration_encoder") if config else "auto"}
             return {"tools": self.tools(), "profiles": PROFILES, "devices": self.devices(),
-                    "hardware": {"gpu": self.app.config.get("restoration_gpu"),
-                                 "encoder": self.app.config.get("restoration_encoder")},
-                    "job": job, "history": [dict(x) for x in self.history[-10:]][::-1]}
+                    "hardware": hardware, "job": job,
+                    "history": [dict(x) for x in self.history[-10:]][::-1]}
 
     def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
         if profile not in PROFILES:
