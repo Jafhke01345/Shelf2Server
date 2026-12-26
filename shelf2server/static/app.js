@@ -899,6 +899,7 @@ async function viewMovie(id) {
     d = x;
     const q = h('input', { class: 'grow', value: d.price_query || d.price_query_default, 'aria-label': 'Search words for prices', maxlength: 200 });
     const out = h('p', { class: 'msg', role: 'status' });
+    const canValue = !!d.include_in_value;
     const run = guard(async () => {
       out.textContent = 'Looking up prices…'; out.className = 'msg';
       try { draw(await api('/api/prices/refresh', { method: 'POST', body: { disc_id: d.id, query: q.value.trim() } })); toast('Price updated', 'ok'); }
@@ -906,10 +907,11 @@ async function viewMovie(id) {
     });
     const has = d.price_median != null;
     const facts = [['Year', d.year], ['Runtime', d.runtime], ['Rating', d.rating], ['Genres', d.genres], ['Director', d.director], ['Cast', d.cast_names], ['UPC', d.upc], ['TMDB', d.tmdb_id ? 'TMDB-' + d.tmdb_id : 'No match'], ['Folder', d.folder]].filter(f => f[1]);
-    const chips = [d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
+    const chips = [d.library_type === 'personal' ? 'Personal video' : d.library_type === 'archive' ? 'Archive footage' : null, d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
     const stat = (k, v) => h('div', { class: 'pstat' }, h('span', { class: 'vlabel' }, k), h('b', {}, v));
     const comps = d.comps || [];
     const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Price'),
+      !canValue ? h('p', { class: 'muted' }, 'UPC pricing and collection valuation are turned off for this item. Edit details to opt it in.') : null,
       has ? h('div', {}, h('div', { class: 'pbig' }, h('b', {}, usd(d.price_median)), h('span', {}, d.price_kind === 'asking' ? ' median asking price' : ' median sold price')),
         h('div', { class: 'pstats' }, stat('Low', usd(d.price_low)), stat('Average', usd(d.price_mean)), stat('High', usd(d.price_high)), stat(d.price_kind === 'asking' ? 'Listings used' : 'Sales used', String(d.price_count))),
         h('p', { class: 'muted small' }, (d.price_source === 'compsniper' ? 'From completed eBay sales through CompSniper.' : 'From current eBay listings found by UPC. These are asking prices, not what copies actually sold for.') + ' Updated ' + when(d.price_at) + '. Extreme prices are left out of the numbers when there are enough listings.'))
@@ -918,8 +920,8 @@ async function viewMovie(id) {
       comps.length ? h('div', { class: 'tablewrap' }, h('table', {}, h('thead', {}, h('tr', {}, h('th', {}, 'Price'), h('th', {}, d.price_kind === 'asking' ? 'Listing' : 'Sold'), h('th', {}, 'Condition'), h('th', {}, 'Title'), h('th'))),
         h('tbody', {}, comps.map(c => h('tr', {}, h('td', { class: 'mono' }, usd(c.price)), h('td', { class: 'small' }, d.price_kind === 'asking' ? '' : when(c.date)), h('td', { class: 'small' }, c.condition || ''), h('td', { class: 'small' }, c.title || ''),
           h('td', {}, /^https:\/\//.test(c.url || '') ? h('a', { href: c.url, target: '_blank', rel: 'noopener noreferrer' }, 'Open') : null)))))) : null,
-      h('label', {}, 'Search words'), h('div', { class: 'row' }, q, h('button', { class: 'primary', onclick: run }, has ? 'Search again' : 'Look up price')),
-      h('p', { class: 'muted small' }, 'Prices are matched by title words, so a special edition or box set can pull in the wrong sales. Change the words and search again to fix it. ' + (S.prices && (S.prices.compsniper || S.prices.ebay) ? '' : 'Add a CompSniper key or eBay keys in Settings first.')), out);
+      canValue ? h('label', {}, 'Search words') : null, canValue ? h('div', { class: 'row' }, q, h('button', { class: 'primary', onclick: run }, has ? 'Search again' : 'Look up price')) : null,
+      canValue ? h('p', { class: 'muted small' }, 'Prices are matched by title words and UPC; special editions or box sets can pull in the wrong sales. ' + (S.prices && (S.prices.compsniper || S.prices.ebay) ? '' : 'Add a CompSniper key or eBay keys in Settings first.')) : null, out);
     view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')),
       h('div', { class: 'card moviehead' }, h('div', { class: 'mposter' }, poster(d.poster_url)),
         h('div', { class: 'minfo' }, h('h2', {}, label(d)), chips.length ? h('div', { class: 'tags' }, chips.map(c => h('span', { class: 'tag ok' }, c))) : null,
