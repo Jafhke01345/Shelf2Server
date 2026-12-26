@@ -7,6 +7,7 @@ publishes via an atomic rename only after ffprobe succeeds.
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -101,6 +102,24 @@ def probe_media(path, ffprobe="ffprobe"):
 def _is_telecine_candidate(info):
     # A candidate only: field order and nominal fps cannot prove 3:2 cadence.
     return info["height"] <= 576 and 28 <= info["frame_rate"] <= 31 and info["field_order"] not in ("progressive", "unknown")
+
+
+def _nvidia_gpu_index(output):
+    """Return the first enumerated NVIDIA Vulkan device index, if one is listed."""
+    for line in str(output or "").splitlines():
+        match = re.match(r"^\\s*(\\d+)\\.\\s*(.+)$", line)
+        if match and "nvidia" in match.group(2).lower():
+            return match.group(1)
+    return None
+
+
+def _is_nvenc_error(message):
+    """Recognize common FFmpeg/NVIDIA encoder initialization failures for CPU fallback."""
+    value = str(message or "").lower()
+    return any(token in value for token in (
+        "nvenc", "libnvidia-encode", "no capable devices found",
+        "cannot load libnvidia-encode", "nvidia encode",
+    ))
 
 
 class RestorationService:
@@ -212,10 +231,22 @@ class RestorationService:
             upscaled = intermediate
             if spec["model"]:
                 upscaled = scratch / "upscaled.mkv"
-                self._update(status="upscaling", stage="video2x", message="Running Video2X · %s" % spec["model"])
+                self._update(status="upscaling", stage="video2x", message="Detecting available Vulkan GPU")
+                # Video2X defaults to Vulkan device 0, which may be an integrated GPU.
+                # Prefer an NVIDIA device when present; otherwise retain Video2X's default selection.
+                gpu_args = []
+                try:
+                    listing = self._run_step([self.tools()["video2x"], "--list-gpus"], 30)
+                    gpu_index = _nvidia_gpu_index(listing)
+                    if gpu_index is not None:
+                        gpu_args = ["-g", gpu_index]
+                except RestorationError as exc:
+                    log.warning("Could not enumerate Video2X GPUs; using its default device: %s", exc)
+                self._check_cancel()
+                self._update(message="Running Video2X · %s" % spec["model"])
                 # Video2X CLI is intentionally invoked as argv, never via a shell.
                 self._run_step([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
-                      "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"])], 86400)
+                      "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"])] + gpu_args, 86400)
             self._check_cancel()
             self._update(status="encoding", stage="finalize", message="Encoding final MKV")
             # Preserve source audio, subtitle streams, metadata and chapters; retain aspect ratio.
@@ -227,7 +258,7 @@ class RestorationService:
             try:
                 self._run_step(encode_args + ["-c:v", "h264_nvenc", "-cq", "18", str(partial)], 86400)
             except RestorationError as exc:
-                if self._cancel.is_set() or "nvenc" not in str(exc).lower():
+                if self._cancel.is_set() or not _is_nvenc_error(str(exc)):
                     raise
                 try:
                     partial.unlink()
