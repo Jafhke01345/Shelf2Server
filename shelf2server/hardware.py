@@ -8,6 +8,7 @@ import platform
 import shutil
 import subprocess
 import time
+import threading
 
 
 def _read_text(path):
@@ -37,7 +38,8 @@ def _linux_memory():
             try:
                 values[parts[0].rstrip(":")] = int(parts[1]) * 1024
             except ValueError:
-                pass
+                # Ignore malformed or unavailable kernel counters.
+                continue
     total = values.get("MemTotal")
     available = values.get("MemAvailable")
     if not total:
@@ -45,6 +47,21 @@ def _linux_memory():
     used = max(0, total - (available if available is not None else values.get("MemFree", 0)))
     return {"total_bytes": total, "used_bytes": used,
             "percent": round(used * 100 / total, 1)}
+
+
+
+def _linux_cpu_times():
+    """Return aggregate Linux CPU counters, or None when /proc is unavailable."""
+    for line in _read_text("/proc/stat").splitlines():
+        if line.startswith("cpu "):
+            try:
+                values = [int(value) for value in line.split()[1:]]
+            except ValueError:
+                return None
+            if len(values) < 4:
+                return None
+            return sum(values), values[3] + (values[4] if len(values) > 4 else 0)
+    return None
 
 
 def _nvidia_gpus():
@@ -118,6 +135,22 @@ class HardwareMonitor:
 
     def __init__(self, storage_paths=None):
         self.storage_paths = list(storage_paths or [])
+        self._cpu_previous = None
+        self._lock = threading.Lock()
+
+    def _sample_linux_cpu(self):
+        current = _linux_cpu_times()
+        if current is None:
+            return None
+        with self._lock:
+            previous = self._cpu_previous
+            self._cpu_previous = current
+        if previous is None:
+            return None
+        total_delta, idle_delta = current[0] - previous[0], current[1] - previous[1]
+        if total_delta <= 0:
+            return None
+        return round(max(0.0, min(100.0, (total_delta - idle_delta) * 100.0 / total_delta)), 1)
 
     def snapshot(self):
         system = {
@@ -139,7 +172,10 @@ class HardwareMonitor:
             memory = {"total_bytes": int(vm.total), "used_bytes": int(vm.used),
                       "percent": float(vm.percent)}
             system["cpu_percent"] = psutil.cpu_percent(interval=None)
-        except (ImportError, OSError, RuntimeError):
+        except ImportError:
+            # Linux can provide a non-blocking delta without third-party packages.
+            system["cpu_percent"] = self._sample_linux_cpu() if system["system"] == "Linux" else None
+        except (OSError, RuntimeError):
             system["cpu_percent"] = None
         gpus = _nvidia_gpus()
         if not gpus:
