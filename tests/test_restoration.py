@@ -73,7 +73,7 @@ class RestorationHelpers(unittest.TestCase):
 
 
     def test_nvidia_gpu_selection_avoids_integrated_device_zero(self):
-        listing = "0. AMD Radeon Graphics\\n1. NVIDIA GeForce RTX 5090\\n2. Intel Graphics"
+        listing = "0. AMD Radeon Graphics\n1. NVIDIA GeForce RTX 5090\n2. Intel Graphics"
         self.assertEqual(_nvidia_gpu_index(listing), "1")
         self.assertIsNone(_nvidia_gpu_index("0. AMD Radeon Graphics"))
 
@@ -81,7 +81,8 @@ class RestorationHelpers(unittest.TestCase):
         self.assertTrue(_is_nvenc_error("Cannot load libnvidia-encode.so.1"))
         self.assertTrue(_is_nvenc_error("Unknown encoder 'h264_nvenc'"))
         self.assertFalse(_is_nvenc_error("Invalid subtitle stream"))
-\n    def test_status_reports_live_elapsed_time(self):
+
+    def test_status_reports_live_elapsed_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             service = RestorationService(SimpleNamespace(data_dir=tmp))
             service.job = {"status": "upscaling", "started_at": time.time() - 4}
