@@ -80,8 +80,10 @@ class RestorationHelpers(unittest.TestCase):
 
     def test_worker_setup_failure_marks_job_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
-            service = RestorationService(SimpleNamespace(data_dir=Path(tmp) / "missing" / "data",
-                                                         stopping=threading.Event()))
+            blocker = Path(tmp) / "not-a-directory"
+            blocker.write_text("block", encoding="utf-8")
+            service = RestorationService(SimpleNamespace(data_dir=tmp, stopping=threading.Event()))
+            service.work_root = blocker / "restoration"
             job = {"id": "setup-failure", "source": str(Path(tmp) / "input.mkv"),
                    "output": str(Path(tmp) / "output.mkv"), "status": "starting",
                    "started_at": time.time()}
