@@ -1139,6 +1139,77 @@ async function viewSettings() {
     h('label', {}, 'How much to show'), modeSel,
     h('p', { class: 'muted small' }, 'Simple hides the extra tabs, buttons and settings you may never use. Nothing is lost: switch to Advanced any time.'),
     h('div', { class: 'row' }, h('button', { onclick: () => { location.hash = '#setup'; } }, 'Check my setup')));
+  const hardwareCard = (() => {
+    const gpuChoices = h('div', { class: 'hardware-grid', role: 'group', 'aria-label': 'AI upscaling GPU' });
+    const encoderChoices = h('div', { class: 'hardware-grid hardware-grid-compact', role: 'group', 'aria-label': 'Final video encoder' });
+    const detectNote = h('p', { class: 'msg muted', role: 'status' }, 'Checking available Vulkan devices…');
+    let devices = [];
+    const selectedGpu = c.restoration_gpu || 'auto';
+    const selectedEncoder = c.restoration_encoder || 'auto';
+    const choice = (host, title, detail, selected, action, disabled = false) => {
+      const b = h('button', { type: 'button', class: 'hardware-choice' + (selected ? ' selected' : '') + (disabled ? ' unavailable' : ''),
+        'aria-pressed': selected ? 'true' : 'false', disabled, onclick: action },
+        h('span', { class: 'hardware-choice-top' }, h('b', {}, title), selected ? h('span', { class: 'chip ok' }, 'Selected') : null),
+        h('span', { class: 'hardware-choice-detail' }, detail));
+      host.append(b);
+      return b;
+    };
+    const saveGpu = async value => {
+      await api('/api/config', { method: 'PUT', body: { restoration_gpu: value } });
+      c.restoration_gpu = value; toast('AI device preference saved', 'ok'); drawGpu();
+    };
+    const saveEncoder = async value => {
+      await api('/api/config', { method: 'PUT', body: { restoration_encoder: value } });
+      c.restoration_encoder = value; toast('Encoding preference saved', 'ok'); drawEncoder();
+    };
+    const drawGpu = () => {
+      gpuChoices.replaceChildren();
+      choice(gpuChoices, 'Auto-detect', 'Prefer NVIDIA when available; otherwise use the first compatible Vulkan device.', (c.restoration_gpu || 'auto') === 'auto', guard(() => saveGpu('auto')));
+      devices.forEach(d => choice(gpuChoices, d.vendor + ' · GPU ' + d.index, d.name,
+        String(c.restoration_gpu) === String(d.index), guard(() => saveGpu(String(d.index)))));
+      if (!devices.length) {
+        gpuChoices.append(h('div', { class: 'hardware-empty' }, h('b', {}, 'No Vulkan GPU detected'),
+          h('span', {}, 'Install or repair the Video2X Vulkan runtime, then run detection again.')));
+      }
+    };
+    const drawEncoder = () => {
+      encoderChoices.replaceChildren();
+      choice(encoderChoices, 'Automatic', 'Use NVIDIA NVENC when available; fall back to CPU x264 if needed.', (c.restoration_encoder || 'auto') === 'auto', guard(() => saveEncoder('auto')));
+      choice(encoderChoices, 'GPU · NVENC', 'Fast hardware video encoding on a supported NVIDIA GPU.', c.restoration_encoder === 'gpu', guard(() => saveEncoder('gpu')));
+      choice(encoderChoices, 'CPU · x264', 'Software encoding on the processor. Slower, with broad compatibility.', c.restoration_encoder === 'cpu', guard(() => saveEncoder('cpu')));
+    };
+    const detect = guard(async () => {
+      detectNote.textContent = 'Detecting Vulkan devices…';
+      try {
+        const r = await api('/api/restoration/devices');
+        devices = r.gpus || [];
+        detectNote.textContent = devices.length ? devices.length + ' compatible GPU' + (devices.length === 1 ? '' : 's') + ' detected · Video2X Vulkan' : (r.error || 'No compatible GPU detected.');
+        detectNote.className = 'msg ' + (devices.length ? 'ok' : 'muted');
+        drawGpu();
+      } catch (e) {
+        detectNote.textContent = 'Hardware detection failed: ' + e.message;
+        detectNote.className = 'msg bad';
+      }
+    });
+    drawGpu(); drawEncoder();
+    api('/api/restoration').then(r => {
+      devices = r.devices && r.devices.gpus || [];
+      detectNote.textContent = devices.length ? devices.length + ' compatible GPU' + (devices.length === 1 ? '' : 's') + ' detected · Video2X Vulkan' : ((r.devices && r.devices.error) || 'No compatible GPU detected yet.');
+      detectNote.className = 'msg ' + (devices.length ? 'ok' : 'muted');
+      drawGpu();
+    }).catch(() => { detectNote.textContent = 'Hardware status is unavailable until the server can be reached.'; });
+    return h('div', { class: 'card hardware-card' },
+      h('div', { class: 'row sp hardware-heading' }, h('div', {}, h('h2', {}, 'Processing hardware'),
+        h('p', { class: 'muted small' }, 'Choose where AI upscaling runs and how the finished video is encoded. These are separate stages.')),
+        h('button', { class: 'sm', type: 'button', onclick: detect }, 'Detect hardware')),
+      h('h3', {}, '01 / AI upscaling device'),
+      h('p', { class: 'muted small' }, 'Video2X uses a compatible Vulkan GPU for AI processing. CPU-only AI upscaling is not offered by this engine.'),
+      gpuChoices, detectNote,
+      h('div', { class: 'hardware-divider' }),
+      h('h3', {}, '02 / Final video encoding'),
+      h('p', { class: 'muted small' }, 'Choose automatic selection, dedicated GPU encoding, or CPU software encoding.'),
+      encoderChoices);
+  })();
   const extra = isAdmin() ? newSettingsCards(c, save) : {};
   const setupCode = S.setupTokenRequired && !c.password_set ? h('input', { placeholder: 'Setup code from the server console' }) : null;
   if (!isAdmin()) {
@@ -1154,6 +1225,7 @@ async function viewSettings() {
       h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { const was = S.muted; S.muted = false; beep('ok'); S.muted = was; if (was) toast('Sound is off. Tick the box to turn it on.'); } }, 'Play test sound')),
       h('p', { class: 'muted small' }, 'These two are saved in this browser only.')),
     ifaceCard,
+    hardwareCard,
     section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
     section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
     section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
