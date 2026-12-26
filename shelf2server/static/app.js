@@ -151,7 +151,7 @@ async function boot() {
   const who = $('#who'); who.hidden = !(S.me && S.me.id); if (S.me) who.textContent = (S.me.display_name || S.me.username) + ' · ' + S.me.role;
   $('#signout').hidden = !(S.me && S.me.id);
 }
-function updateNav() { $('#nav-rip').hidden = !(S.rip.makemkv && adv()); $('#nav-restoration').hidden = !adv(); $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
+function updateNav() { $('#nav-rip').hidden = false; $('#nav-restoration').hidden = false; $('#nav-dash').hidden = !adv(); $('#nav-admin').hidden = !(S.me && S.me.id && S.me.role === 'admin'); }
 $('#signout').addEventListener('click', guard(async () => { await api('/api/logout', { method: 'POST' }); showLogin(); }));
 /* Live updates: the server pushes a small state snapshot whenever something changes; polling stays as a fallback. */
 function live() {
@@ -369,8 +369,8 @@ async function viewRestoration() {
     await api('/api/restoration/start', { method: 'POST', body: { source: source.value.trim(), output: output.value.trim() || null, profile: profile.value, deinterlace: deint.value } });
     toast('Restoration started'); await refresh();
   });
-  $('#view').append(h('h2', {}, 'Restoration'), h('p', { class: 'muted small' }, 'Optional AI restoration for DVD, Blu-ray and UHD Blu-ray files already in your Movies library. It never changes the source rip or the standard HandBrake workflow.'),
-    h('div', { class: 'card' }, h('h2', {}, 'New restoration'), h('label', {}, 'Source file path'), source,
+  $('#view').append(h('h2', {}, 'Home Movie Upscaling'), h('p', { class: 'muted small' }, 'Upscale family recordings and personal videos. Other restoration engines and processing controls stay available here under the hood; this workflow never changes your source file.'),
+    h('div', { class: 'card' }, h('h2', {}, 'Upscale a home movie'), h('label', {}, 'Source file path'), source,
       h('label', {}, 'Output file path'), output, h('label', {}, 'Restoration profile'), profile,
       h('label', {}, 'Interlacing'), deint, h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
       h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration'))),
@@ -814,12 +814,13 @@ function viewLibrary() {
     if (x.kind === 'tv') tags.push(h('span', { class: 'tag' }, 'TV'));
     if (x.library_type === 'personal') tags.push(h('span', { class: 'tag' }, 'Personal video'));
     if (x.library_type === 'archive') tags.push(h('span', { class: 'tag' }, 'Archive footage'));
+    if (x.library_type === 'custom' && x.custom_category) tags.push(h('span', { class: 'tag' }, x.custom_category));
     else if (x.origin === 'jellyfin') tags.push(h('span', { class: 'tag' }, 'From Jellyfin'));
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
       if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
     if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
-    const price = x.library_type !== 'commercial' || !x.include_in_value ? h('div', { class: 'pprice none' }, 'Not valued')
+    const price = !x.include_in_value ? h('div', { class: 'pprice none' }, 'Not valued')
       : x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
       : (hasPrices() ? h('div', { class: 'pprice none' }, 'No price yet') : null);
     return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
@@ -839,7 +840,7 @@ function viewLibrary() {
         x.library_type === 'personal' ? h('span', { class: 'chip neutral' }, 'Personal') : x.library_type === 'archive' ? h('span', { class: 'chip neutral' }, 'Archive') : null), h('div', { class: 'small muted mono' }, x.folder)),
       h('td', { class: 'mono small' }, x.upc || '—'),
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
-      h('td', { class: 'small mono' }, x.library_type !== 'commercial' || !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
+      h('td', { class: 'small mono' }, !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
@@ -865,10 +866,12 @@ function editDisc(x, done) {
   const f = {};
   const field = (key, text, cls = '', tag = 'input') => { f[key] = h(tag, { value: x[key] == null ? '' : x[key], rows: tag === 'textarea' ? 4 : null }); if (tag === 'textarea') f[key].value = x[key] || ''; return h('div', { class: cls }, h('label', {}, text), f[key]); };
   f.kind = h('select', {}, h('option', { value: 'movie' }, 'Movie'), h('option', { value: 'tv' }, 'TV show')); f.kind.value = x.kind;
-  f.library_type = h('select', {}, h('option', { value: 'commercial' }, 'Commercial release (movie / TV)'), h('option', { value: 'personal' }, 'Personal video (home movies / family)'), h('option', { value: 'archive' }, 'Historical / archival footage'));
+  f.library_type = h('select', {}, h('option', { value: 'commercial' }, 'Commercial release (DVD / TV)'), h('option', { value: 'personal' }, 'Home movie / personal video'), h('option', { value: 'custom' }, 'My own category'));
+  f.custom_category = h('input', { type: 'text', maxlength: 80, placeholder: 'e.g. War footage, news archive, downloaded documentary', value: x.custom_category || '' });
   f.library_type.value = x.library_type || 'commercial';
   f.include_in_value = h('input', { type: 'checkbox' }); f.include_in_value.checked = x.include_in_value == null ? f.library_type.value === 'commercial' : !!x.include_in_value;
-  f.library_type.addEventListener('change', () => { if (f.library_type.value !== 'commercial') f.include_in_value.checked = false; });
+  const categoryWrap = h('div', {}, h('label', {}, 'Your category name'), f.custom_category); categoryWrap.hidden = f.library_type.value !== 'custom';
+  f.library_type.addEventListener('change', () => { categoryWrap.hidden = f.library_type.value !== 'custom'; if (f.library_type.value !== 'commercial') f.include_in_value.checked = false; });
   const res = h('div', { class: 'cands' });
   const q = h('input', { class: 'grow', placeholder: 'Wrong match? Search TMDB', value: x.title || '' });
   const err = h('p', { class: 'msg bad', role: 'alert' });
@@ -876,7 +879,7 @@ function editDisc(x, done) {
     h('div', { class: 'grid2' }, field('title', 'Title', 'full'), field('year', 'Year'), h('div', {}, h('label', {}, 'Type'), f.kind),
       field('upc', 'UPC'), field('runtime', 'Runtime'), field('genres', 'Genres'), field('rating', 'Rating'), field('director', 'Director / Creator'), field('cast_names', 'Cast'),
       field('plot', 'Plot', 'full', 'textarea'), field('notes', 'Notes', 'full'),
-      h('div', {}, h('label', {}, 'Library category'), f.library_type),
+      h('div', {}, h('label', {}, 'Library category'), f.library_type), categoryWrap,
       h('div', {}, h('label', {}, 'Collection value'), h('label', { class: 'checkline' }, f.include_in_value, ' Include in UPC-based collection valuation'))),
     isNew ? null : h('div', {}, h('label', {}, 'Re-match to a different TMDB title'), h('div', { class: 'row' }, q, h('button', { onclick: guard(async () => { const r = await api('/api/search?kind=' + x.kind + '&query=' + encodeURIComponent(q.value)); res.replaceChildren(...r.results.map(c => h('button', { class: 'cand', onclick: guard(async () => { await api('/api/discs/' + x.id + '/rematch', { method: 'POST', body: { tmdb_id: c.id } }); d.close(); toast('Re-matched', 'ok'); done(); }) }, poster(c.poster_url), h('span', { class: 't' }, label(c))))); }) }, 'Search')), res),
     err,
@@ -907,7 +910,7 @@ async function viewMovie(id) {
     });
     const has = d.price_median != null;
     const facts = [['Year', d.year], ['Runtime', d.runtime], ['Rating', d.rating], ['Genres', d.genres], ['Director', d.director], ['Cast', d.cast_names], ['UPC', d.upc], ['TMDB', d.tmdb_id ? 'TMDB-' + d.tmdb_id : 'No match'], ['Folder', d.folder]].filter(f => f[1]);
-    const chips = [d.library_type === 'personal' ? 'Personal video' : d.library_type === 'archive' ? 'Archive footage' : null, d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
+    const chips = [d.library_type === 'personal' ? 'Home movie' : d.library_type === 'archive' ? 'Archive footage' : d.library_type === 'custom' ? (d.custom_category || 'Custom category') : null, d.ripped_at ? 'Ripped' : null, d.converted_at ? 'Converted' : null, d.subs_at ? '.en.srt subtitles' : null, d.exported_at ? 'NFO ready' : null, d.in_jellyfin ? 'In Jellyfin' : null, d.norm_at ? 'Audio normalized' : null, d.origin === 'jellyfin' ? 'From Jellyfin' : null].filter(Boolean);
     const stat = (k, v) => h('div', { class: 'pstat' }, h('span', { class: 'vlabel' }, k), h('b', {}, v));
     const comps = d.comps || [];
     const priceCard = h('div', { class: 'card' }, h('h2', {}, 'Price'),
