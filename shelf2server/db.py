@@ -402,7 +402,7 @@ class Database:
 
     def value_summary(self, q="", kind="", flag=""):
         clause, params = self._where(q, kind, flag)
-        clause += (" AND " if clause else " WHERE ") + "library_type='commercial' AND include_in_value=1"
+        clause += (" AND " if clause else " WHERE ") + "include_in_value=1"
         r = self._one("SELECT COUNT(*) AS n, SUM(price_median IS NOT NULL) AS priced, ROUND(SUM(price_median),2) AS total, "
                       "ROUND(SUM(price_low),2) AS low, ROUND(SUM(price_high),2) AS high, "
                       "SUM(price_median IS NOT NULL AND price_kind='asking') AS asking, MAX(price_at) AS updated FROM discs" + clause, params)
@@ -410,7 +410,7 @@ class Database:
                 "high": r["high"] or 0.0, "asking": int(r["asking"] or 0), "updated": r["updated"]}
 
     def priceable(self):
-        return self._all("SELECT id, title, price_at FROM discs WHERE include_in_value=1 AND library_type='commercial' ORDER BY id")
+        return self._all("SELECT id, title, price_at FROM discs WHERE include_in_value=1 ORDER BY id")
 
     def set_price(self, disc_id, stats, source, kind, comps, query, note):
         self._run("UPDATE discs SET price_median=?,price_mean=?,price_low=?,price_high=?,price_count=?,price_source=?,price_kind=?,"
