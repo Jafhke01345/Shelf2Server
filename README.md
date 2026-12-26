@@ -133,6 +133,18 @@ Movies only for now; TV discs with several episodes are planned.
 The current rip service runs one rip/encode job at a time, even if MakeMKV detects multiple optical drives. Multi-drive extraction with separate encode scheduling is a planned upgrade, not a current feature.
 The project operator has also verified the physical-disc ripping workflow on their own hardware. Automated tests still use stand-in MakeMKV and HandBrake executables; real-disc verification on one setup does not establish compatibility with every drive, disc format, operating system, or deployment. Please report hardware-specific issues.
 
+### Optional AI restoration (DVD, Blu-ray and UHD Blu-ray)
+
+The **Restore** page is an optional second-stage workflow for video files already in the configured Movies library. It does not replace MakeMKV or HandBrake, and it never edits or overwrites the source rip. DVD live-action restoration is the default profile; animation has a separate RealESRGAN model. Blu-ray and UHD Blu-ray have source-specific profiles, plus a conservative no-AI profile.
+
+- Install FFmpeg/ffprobe and Video2X 6.x on the host. Video2X's current CLI uses `-i`, `-o`, `-p realesrgan`, `-s`, and `--realesrgan-model`; GPU enumeration/selection is available with `--list-gpus` / `-g` ([Video2X command-line guide](https://docs.video2x.org/running/command-line.html)).
+- Choose a source file inside the configured Movies folder, a profile, and interlace handling. The automatic DVD path only treats low-resolution ~29.97fps interlaced material as an IVTC candidate; that is a heuristic, not proof of film cadence. Review results before batch use. Mixed/native-video material may need manual deinterlacing or no cadence conversion.
+- The final MKV maps source audio/subtitles, metadata and chapters, then validates the output before moving it into place. NVENC availability depends on the host FFmpeg build and NVIDIA driver; if unavailable, use a build with NVENC or choose a software-encoding fallback after it is added.
+- Scratch work lives in `data/restoration/job-<id>`. Failed work is retained for diagnosis; completed/cancelled scratch is removed. Source files are never deleted.
+- The initial worker is one job at a time and in-memory: it is supervised while the app runs, but queued jobs and automatic crash-resume are not yet implemented. Do not treat output-exists as proof of a completed job.
+
+Native EndeavourOS/Linux is the primary performance target. Docker remains supported, but Video2X GPU access requires host Vulkan drivers and appropriate GPU device/runtime passthrough. Windows/macOS support depends on compatible FFmpeg, Video2X and GPU backends; the optional feature is not yet verified on every OS/architecture. Test each profile with representative discs before unattended use.
+
 ### Hands-free: scan, insert, next
 
 Turn on **Rip automatically when a disc goes in** (Scan page or Settings). Then for each disc: scan the box, put the disc in, take it out when the tray opens. The disc is ripped for the movie you scanned last (within 30 minutes) or the next one in the queue, and if you insert first, it waits in the drive until you scan its barcode. When the movie lands, Jellyfin is told to scan its library so it shows up right away, and a notification (ntfy, Discord, Slack, Gotify or a webhook) can tell you to insert the next one. On Linux the drive is watched with a cheap ioctl that does not spin the disc; elsewhere MakeMKV is asked every few seconds.
