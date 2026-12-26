@@ -387,3 +387,17 @@ The user has clarified that they run **EndeavourOS**. Treat EndeavourOS (Arch Li
 ### Updated first milestone
 
 Before changing the dashboard, implement and test a read-only Linux hardware/tool inventory on EndeavourOS. It should report capability and availability, not modify drivers, install packages, change permissions or tune the machine. Capture the existing dashboard at the same viewport/theme before adding the compact telemetry panel. Windows and Docker adapters follow behind the same normalized interface.
+
+
+## 13. Confirmed deployment choice: native EndeavourOS first; Docker is intentional secondary option
+
+The user has clarified that Shelf2Server runs **directly on EndeavourOS**, not inside Docker. Docker support was an intentional design choice for portability and deployment flexibility, not the current runtime.
+
+Implementation implications:
+
+- Treat the native EndeavourOS process as the authoritative primary deployment and performance baseline.
+- Native Shelf2Server should access host NVIDIA telemetry, HandBrakeCLI, MakeMKV and optical devices through normal host permissions and configured executable paths.
+- Do not introduce Docker, container runtime dependencies, NVIDIA Container Toolkit or device passthrough into the native install path.
+- Keep Docker as a separately tested, first-class optional deployment target. Its setup must explicitly document GPU and optical-drive device access and must not dictate native architecture.
+- Ensure diagnostics clearly identify the active deployment mode (native vs container) and report host/container resource scope accurately.
+- Prioritize native Linux hardware monitoring and verified NVENC capability first; validate Docker parity afterward.
