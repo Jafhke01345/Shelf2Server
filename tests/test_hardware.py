@@ -1,5 +1,5 @@
 import unittest
-from unittest import mock
+import unittest.mock as mock
 
 from shelf2server import hardware
 
@@ -27,6 +27,16 @@ class HardwareTests(unittest.TestCase):
         self.assertEqual(result[0]["name"], "NVIDIA RTX 5090")
         self.assertEqual(result[0]["utilization_percent"], 42.0)
         self.assertEqual(result[0]["temperature_c"], 55.0)
+
+    def test_linux_cpu_counter_delta(self):
+        monitor = hardware.HardwareMonitor()
+        with mock.patch.object(hardware, "_linux_cpu_times", side_effect=[(100, 40), (200, 60)]):
+            self.assertIsNone(monitor._sample_linux_cpu())
+            self.assertEqual(monitor._sample_linux_cpu(), 80.0)
+
+    def test_linux_cpu_counter_unavailable(self):
+        with mock.patch.object(hardware, "_linux_cpu_times", return_value=None):
+            self.assertIsNone(hardware.HardwareMonitor()._sample_linux_cpu())
 
     def test_no_nvidia_tool_means_no_gpu_reading(self):
         with mock.patch.object(hardware.shutil, "which", return_value=None):
