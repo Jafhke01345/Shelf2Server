@@ -3,10 +3,11 @@ import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 
-from shelf2server.restoration import RestorationError, _is_telecine_candidate, _run, probe_media
+from shelf2server.restoration import RestorationError, RestorationService, _is_telecine_candidate, _run, probe_media
 
 
 class RestorationHelpers(unittest.TestCase):
@@ -68,6 +69,27 @@ class RestorationHelpers(unittest.TestCase):
         self.assertFalse(worker.is_alive(), "cancel did not stop the subprocess")
         self.assertTrue(any("cancelled" in message.lower() for message in errors))
         self.assertIsNone(observed[-1])
+
+    def test_status_reports_live_elapsed_time(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = RestorationService(SimpleNamespace(data_dir=tmp))
+            service.job = {"status": "upscaling", "started_at": time.time() - 4}
+            status = service.status()
+        self.assertGreaterEqual(status["job"]["elapsed_seconds"], 3)
+        self.assertLess(status["job"]["elapsed_seconds"], 10)
+
+    def test_worker_setup_failure_marks_job_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = RestorationService(SimpleNamespace(data_dir=Path(tmp) / "missing" / "data",
+                                                         stopping=threading.Event()))
+            job = {"id": "setup-failure", "source": str(Path(tmp) / "input.mkv"),
+                   "output": str(Path(tmp) / "output.mkv"), "status": "starting",
+                   "started_at": time.time()}
+            service.job = dict(job)
+            service._work(job, {"model": "", "source": "any"}, "off")
+            self.assertEqual(service.job["status"], "failed")
+            self.assertIn("error", service.job)
+            self.assertEqual(len(service.history), 1)
 
 
 if __name__ == "__main__":
