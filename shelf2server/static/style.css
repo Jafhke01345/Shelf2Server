@@ -213,4 +213,4 @@ button.glow{border-color:var(--ac);color:var(--primary-tx);box-shadow:var(--glow
 h3{font-size:15px;margin:16px 0 6px}
 
 /* Restoration worker progress: native indeterminate progress until a trustworthy percentage exists. */
-.restoration-progress{display:block;width:100%;height:12px;margin:12px 0;accent-color:var(--cyan)}
+.restoration-progress{display:block;width:100%;height:12px;margin:12px 0;accent-color:var(--ac)}
