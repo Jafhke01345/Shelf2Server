@@ -812,12 +812,15 @@ function viewLibrary() {
     const tags = [x.tmdb_id ? h('span', { class: 'tag blue' }, 'TMDB-' + x.tmdb_id) : h('span', { class: 'tag warn' }, 'No match'),
       x.exported_at ? h('span', { class: 'tag ok' }, 'NFO ready') : h('span', { class: 'tag' }, 'No NFO')];
     if (x.kind === 'tv') tags.push(h('span', { class: 'tag' }, 'TV'));
+    if (x.library_type === 'personal') tags.push(h('span', { class: 'tag' }, 'Personal video'));
+    if (x.library_type === 'archive') tags.push(h('span', { class: 'tag' }, 'Archive footage'));
     else if (x.origin === 'jellyfin') tags.push(h('span', { class: 'tag' }, 'From Jellyfin'));
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
       if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
     if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
-    const price = x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
+    const price = x.library_type !== 'commercial' || !x.include_in_value ? h('div', { class: 'pprice none' }, 'Not valued')
+      : x.price_median != null ? h('div', { class: 'pprice', title: x.price_count + ' ' + kindWord(x.price_kind) + ' price' + (x.price_count === 1 ? '' : 's') + ' · ' + when(x.price_at) }, h('b', {}, usd(x.price_median)), h('span', {}, x.price_kind === 'asking' ? 'asking' : 'median sold'))
       : (hasPrices() ? h('div', { class: 'pprice none' }, 'No price yet') : null);
     return h('div', { class: 'pcard' }, cb, h('button', { class: 'pimg', 'aria-label': 'Open ' + x.title, onclick: () => { location.hash = '#movie/' + x.id; } }, poster(x.poster_url)),
       h('div', { class: 'pt' }, label(x)), price, h('div', { class: 'tags' }, tags),
@@ -832,10 +835,11 @@ function viewLibrary() {
     const cb = h('input', { type: 'checkbox', 'aria-label': 'Select ' + x.title, onchange: e => { e.target.checked ? L.sel.add(x.id) : L.sel.delete(x.id); load(); } });
     cb.checked = L.sel.has(x.id);
     return h('tr', {}, h('td', {}, cb), h('td', { class: 'thumb' }, poster(x.poster_url)),
-      h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null), h('div', { class: 'small muted mono' }, x.folder)),
+      h('td', {}, h('div', {}, label(x), x.kind === 'tv' ? ' ' : '', x.kind === 'tv' ? h('span', { class: 'chip neutral' }, 'TV') : null,
+        x.library_type === 'personal' ? h('span', { class: 'chip neutral' }, 'Personal') : x.library_type === 'archive' ? h('span', { class: 'chip neutral' }, 'Archive') : null), h('div', { class: 'small muted mono' }, x.folder)),
       h('td', { class: 'mono small' }, x.upc || '—'),
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
-      h('td', { class: 'small mono' }, x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
+      h('td', { class: 'small mono' }, x.library_type !== 'commercial' || !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
@@ -861,18 +865,24 @@ function editDisc(x, done) {
   const f = {};
   const field = (key, text, cls = '', tag = 'input') => { f[key] = h(tag, { value: x[key] == null ? '' : x[key], rows: tag === 'textarea' ? 4 : null }); if (tag === 'textarea') f[key].value = x[key] || ''; return h('div', { class: cls }, h('label', {}, text), f[key]); };
   f.kind = h('select', {}, h('option', { value: 'movie' }, 'Movie'), h('option', { value: 'tv' }, 'TV show')); f.kind.value = x.kind;
+  f.library_type = h('select', {}, h('option', { value: 'commercial' }, 'Commercial release (movie / TV)'), h('option', { value: 'personal' }, 'Personal video (home movies / family)'), h('option', { value: 'archive' }, 'Historical / archival footage'));
+  f.library_type.value = x.library_type || 'commercial';
+  f.include_in_value = h('input', { type: 'checkbox' }); f.include_in_value.checked = x.include_in_value == null ? f.library_type.value === 'commercial' : !!x.include_in_value;
+  f.library_type.addEventListener('change', () => { if (f.library_type.value !== 'commercial') f.include_in_value.checked = false; });
   const res = h('div', { class: 'cands' });
   const q = h('input', { class: 'grow', placeholder: 'Wrong match? Search TMDB', value: x.title || '' });
   const err = h('p', { class: 'msg bad', role: 'alert' });
   d.replaceChildren(h('h2', {}, isNew ? 'Add a disc' : 'Edit disc'),
     h('div', { class: 'grid2' }, field('title', 'Title', 'full'), field('year', 'Year'), h('div', {}, h('label', {}, 'Type'), f.kind),
       field('upc', 'UPC'), field('runtime', 'Runtime'), field('genres', 'Genres'), field('rating', 'Rating'), field('director', 'Director / Creator'), field('cast_names', 'Cast'),
-      field('plot', 'Plot', 'full', 'textarea'), field('notes', 'Notes', 'full')),
+      field('plot', 'Plot', 'full', 'textarea'), field('notes', 'Notes', 'full'),
+      h('div', {}, h('label', {}, 'Library category'), f.library_type),
+      h('div', {}, h('label', {}, 'Collection value'), h('label', { class: 'checkline' }, f.include_in_value, ' Include in UPC-based collection valuation'))),
     isNew ? null : h('div', {}, h('label', {}, 'Re-match to a different TMDB title'), h('div', { class: 'row' }, q, h('button', { onclick: guard(async () => { const r = await api('/api/search?kind=' + x.kind + '&query=' + encodeURIComponent(q.value)); res.replaceChildren(...r.results.map(c => h('button', { class: 'cand', onclick: guard(async () => { await api('/api/discs/' + x.id + '/rematch', { method: 'POST', body: { tmdb_id: c.id } }); d.close(); toast('Re-matched', 'ok'); done(); }) }, poster(c.poster_url), h('span', { class: 't' }, label(c))))); }) }, 'Search')), res),
     err,
     h('div', { class: 'row sp', style: null }, h('div', {}, isNew ? null : h('button', { class: 'danger', onclick: guard(async () => { if (!await ask('Delete this disc from your library?', 'Delete', true)) return; await api('/api/discs/' + x.id, { method: 'DELETE' }); done(); }) }, 'Delete')),
       h('div', { class: 'row' }, h('button', { onclick: () => d.close() }, 'Cancel'), h('button', { class: 'primary', onclick: async () => {
-        const body = {}; for (const k of Object.keys(f)) body[k] = f[k].value;
+        const body = {}; for (const k of Object.keys(f)) body[k] = k === 'include_in_value' ? f[k].checked : f[k].value;
         try { await api(isNew ? '/api/discs' : '/api/discs/' + x.id, { method: isNew ? 'POST' : 'PUT', body }); d.close(); done(); } catch (e) { err.textContent = e.message; }
       } }, 'Save'))));
   d.onclose = null; d.showModal();
