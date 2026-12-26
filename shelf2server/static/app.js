@@ -14,7 +14,7 @@ const h = (tag, attrs = {}, ...kids) => {
   for (const c of kids.flat()) { if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(String(c))); }
   return e;
 };
-const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '', viewToken: 0 };
+const S = { statHosts: [], rip: {}, ripDisc: null, ripTimer: null, hardwareTimer: null, config: {}, stats: {}, scans: [], counts: {}, seen: {}, muted: false, timer: null, view: '', viewToken: 0, restorationRender: null, restorationLive: null };
 try { S.muted = localStorage.getItem('muted') === '1'; } catch (e) {}
 
 /* ---------- appearance ---------- */
@@ -161,6 +161,10 @@ function live() {
     let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
     const changed = JSON.stringify(d.scans) !== JSON.stringify(S.counts) || JSON.stringify(d.stats) !== JSON.stringify(S.stats);
     S.live = d; S.liveAt = Date.now();
+    if (JSON.stringify(d.restoration) !== JSON.stringify(S.restorationLive)) {
+      S.restorationLive = d.restoration;
+      if (S.restorationRender) S.restorationRender(d.restoration);
+    }
     if (changed) poll(true);
     if (d.autorip && d.autorip.last && d.autorip.last !== S.autoripLast) { if (S.autoripLast !== undefined) toast(d.autorip.last); S.autoripLast = d.autorip.last; }
   });
@@ -237,6 +241,7 @@ const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashbo
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
   S.viewToken += 1;
+  S.restorationRender = null;
   clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); clearTimeout(S.restorationTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
@@ -359,46 +364,52 @@ async function viewRestoration() {
   let refreshBusy = false;
   let keepPolling = true;
   const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
+  const renderJob = j => {
+    if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
+    if (!j) {
+      status.replaceChildren(h('p', { class: 'muted' }, 'No restoration job yet.'));
+      return;
+    }
+    const active = activeStatuses.includes(j.status);
+    const pct = Number(j.percent);
+    const progress = h('progress', { class: 'restoration-progress', max: 100 });
+    if (Number.isFinite(pct) && (pct > 0 || j.status === 'done')) progress.value = Math.max(0, Math.min(100, pct));
+    const elapsed = Math.max(0, Number(j.elapsed_seconds) || (j.started_at ? Math.floor(Date.now() / 1000 - j.started_at) : 0));
+    const mins = Math.floor(elapsed / 60), secs = elapsed % 60;
+    const progressLabel = j.status === 'done' ? '100% complete' :
+      (Number.isFinite(pct) && pct > 0 ? Math.round(pct) + '%' : (active ? 'Processing · percentage unavailable' : 'Progress unavailable'));
+    status.replaceChildren(
+      h('div', {},
+        h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status),
+          h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
+        progress,
+        h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
+        j.error ? h('p', { class: 'small msg bad' }, j.error) : null,
+        j.output ? h('p', { class: 'small' }, j.output) : null,
+        active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
+  };
+  S.restorationRender = renderJob;
   const refresh = async () => {
     if (refreshBusy || S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
     refreshBusy = true;
     try {
-      const s = await api('/api/restoration');
+      const current = await api('/api/restoration');
       if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
-      tools.textContent = 'FFmpeg: ' + (s.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (s.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (s.tools.video2x ? 'ready' : 'missing');
-      const j = s.job;
-      if (!j) {
-        status.replaceChildren(h('p', { class: 'muted' }, 'No restoration job yet.'));
-      } else {
-        const active = activeStatuses.includes(j.status);
-        const pct = Number(j.percent);
-        const progress = h('progress', { class: 'restoration-progress', max: 100 });
-        if (Number.isFinite(pct) && (pct > 0 || j.status === 'done')) progress.value = Math.max(0, Math.min(100, pct));
-        const elapsed = Math.max(0, Number(j.elapsed_seconds) || (j.started_at ? Math.floor(Date.now() / 1000 - j.started_at) : 0));
-        const mins = Math.floor(elapsed / 60), secs = elapsed % 60;
-        const progressLabel = j.status === 'done' ? '100% complete' :
-          (Number.isFinite(pct) && pct > 0 ? Math.round(pct) + '%' : (active ? 'Processing · percentage unavailable' : 'Progress unavailable'));
-        status.replaceChildren(
-          h('div', {},
-            h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status),
-              h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
-            progress,
-            h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
-            j.error ? h('p', { class: 'small msg bad' }, j.error) : null,
-            j.output ? h('p', { class: 'small' }, j.output) : null,
-            active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
-      }
+      tools.textContent = 'FFmpeg: ' + (current.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (current.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (current.tools.video2x ? 'ready' : 'missing');
+      renderJob(current.job);
     } catch (e) {
       if (e.status === 401) keepPolling = false;
-      if (S.view === 'restoration' && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
+      if (S.view === 'restoration' && S.viewToken === viewToken && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
     } finally {
       refreshBusy = false;
       // A request from an older view must never cancel or replace the current view's timer.
       if (S.viewToken === viewToken) {
         clearTimeout(S.restorationTimer);
         S.restorationTimer = null;
+        const streaming = S.es && S.liveAt && Date.now() - S.liveAt < 30000;
+        const delay = streaming ? 15000 : 2500;
         if (keepPolling && S.view === 'restoration' && status.isConnected) {
-          S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
+          S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, delay);
         }
       }
     }
@@ -414,6 +425,7 @@ async function viewRestoration() {
       h('label', {}, 'Interlacing'), deint, h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
       h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration'))),
     h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status));
+  renderJob(st.job);
   await refresh();
 }
 
