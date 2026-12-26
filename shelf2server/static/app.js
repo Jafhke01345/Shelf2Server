@@ -355,6 +355,7 @@ async function viewRestoration() {
   const status = h('div', { class: 'job' });
   const tools = h('p', { class: 'small muted' }, 'Checking FFmpeg, ffprobe and Video2X…');
   let refreshBusy = false;
+  let keepPolling = true;
   const activeStatuses = ['starting','probing','preparing','upscaling','encoding','validating','cancelling'];
   const refresh = async () => {
     if (refreshBusy || S.view !== 'restoration') return;
@@ -386,12 +387,13 @@ async function viewRestoration() {
             active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
       }
     } catch (e) {
+      if (e.status === 401) keepPolling = false;
       if (S.view === 'restoration') status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
     } finally {
       refreshBusy = false;
       clearTimeout(S.restorationTimer);
       S.restorationTimer = null;
-      if (S.view === 'restoration') {
+      if (keepPolling && S.view === 'restoration') {
         S.restorationTimer = setTimeout(() => { S.restorationTimer = null; refresh(); }, 2500);
       }
     }
