@@ -72,6 +72,15 @@ class CompSniperPath(PriceCase):
         self.assertEqual(headers["Authorization"], "Bearer cs_live_abc")
         self.assertEqual(self.web.ebay_calls, [])                       # no fallback needed
 
+
+    def test_personal_and_archive_items_are_never_sent_to_upc_pricing(self):
+        for category in ("personal", "archive"):
+            item = self.app.db.add_disc({"title": category, "upc": "123456789012", "library_type": category})
+            with self.assertRaises(SourceError):
+                self.app.prices.refresh(item["id"])
+        self.assertEqual(self.web.cs_calls, [])
+        self.assertEqual(self.web.ebay_calls, [])
+
     def test_bad_rows_are_ignored(self):
         items = sold(10) + [{"soldPrice": "n/a"}, {"soldPrice": 5, "soldCurrency": "GBP"}, {"soldPrice": 0}]
         items[0]["url"] = "javascript:alert(1)"
