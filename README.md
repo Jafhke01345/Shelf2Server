@@ -130,6 +130,7 @@ and add yourself to the `optical` group (`sudo usermod -aG optical $USER`, then 
 MakeMKV needs a license key (it has a free beta key); that is between you and MakeMKV.
 Neither program is bundled. Whether you may rip a disc depends on where you live, so check before you do.
 Movies only for now; TV discs with several episodes are planned.
+The current rip service runs one rip/encode job at a time, even if MakeMKV detects multiple optical drives. Multi-drive extraction with separate encode scheduling is a planned upgrade, not a current feature.
 The project operator has also verified the physical-disc ripping workflow on their own hardware. Automated tests still use stand-in MakeMKV and HandBrake executables; real-disc verification on one setup does not establish compatibility with every drive, disc format, operating system, or deployment. Please report hardware-specific issues.
 
 ### Hands-free: scan, insert, next
