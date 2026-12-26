@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from pathlib import Path
 
-from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,\n                                       _is_telecine_candidate, _run, probe_media)
+from shelf2server.restoration import (RestorationError, RestorationService, _is_nvenc_error, _nvidia_gpu_index,
+                                       _is_telecine_candidate, _run, probe_media)
 
 
 class RestorationHelpers(unittest.TestCase):
