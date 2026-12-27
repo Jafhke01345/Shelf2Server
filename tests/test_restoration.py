@@ -134,13 +134,17 @@ class RestorationLiveState(AppCase):
 VIDEO2X = r'''#!%(py)s
 import subprocess, sys
 a = sys.argv[1:]
+NO_COPY = %(no_copy)r
+if a == ["--help"]:
+    print("\\n".join("  %%s  Do not copy" %% o for o in NO_COPY))
+    sys.exit(0)
 if a == ["--list-devices"]:
     print("0. Fake GPU\\n\\tType: Discrete GPU")
     sys.exit(0)
 opts = {}
 while a:
     k = a.pop(0)
-    if k in ("--no-copy-streams", "--no-progress"):
+    if k in NO_COPY + ("--no-progress",):
         opts[k] = True
     elif k in ("-i", "-o", "-p", "-s", "-d", "--realesrgan-model"):
         opts[k] = a.pop(0)
@@ -155,13 +159,15 @@ FFMPEG_HERE = shutil.which("ffmpeg") and shutil.which("ffprobe") and sys.platfor
 
 @unittest.skipUnless(FFMPEG_HERE, "needs real ffmpeg and ffprobe")
 class RestorationEndToEnd(AppCase):
+    no_copy = ("--no-copy-streams",)          # Video2X 6.4.0
+
     def setUp(self):
         super().setUp()
         self.movies = Path(self.tmp) / "Movies" / "Home (2001)"
         self.movies.mkdir(parents=True)
         fake = Path(self.tmp) / "bin" / "video2x"
         fake.parent.mkdir()
-        fake.write_text(VIDEO2X % {"py": sys.executable})
+        fake.write_text(VIDEO2X % {"py": sys.executable, "no_copy": self.no_copy})
         fake.chmod(0o755)
         env = patch.dict(os.environ, {"PATH": str(fake.parent) + os.pathsep + os.environ["PATH"]})
         env.start()
@@ -195,6 +201,11 @@ class RestorationEndToEnd(AppCase):
         got = self.streams(out)
         self.assertEqual((got["video"]["width"], got["subtitle"]["codec_name"]), (1920, "subrip"))      # DVD profiles target 1920 wide
         self.assertIn("audio", got)
+
+    def test_newer_video2x_split_copy_options(self):
+        fake = Path(self.tmp) / "bin" / "video2x"
+        fake.write_text(VIDEO2X % {"py": sys.executable, "no_copy": ("--no-copy-audio-streams", "--no-copy-subtitle-streams")})
+        self.assertIn("audio", self.streams(self.restore(self.make("Home (2001).mp4"))))
 
     def test_conservative_copies_the_picture(self):
         out = self.restore(self.make("Home (2001).mkv"), "conservative")

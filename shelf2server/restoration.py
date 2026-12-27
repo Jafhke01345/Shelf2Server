@@ -317,12 +317,17 @@ class RestorationService:
                         raise
                     log.warning("Could not enumerate Video2X GPUs; using its default device: %s", exc)
                 self._check_cancel()
+                # Builds newer than 6.4.0 split --no-copy-streams in two, so ask which one this copy takes.
+                if "--no-copy-audio-streams" in self._run_step([self.tools()["video2x"], "--help"], 30):
+                    no_copy = ["--no-copy-audio-streams", "--no-copy-subtitle-streams"]
+                else:
+                    no_copy = ["--no-copy-streams"]
                 self._update(message="Running Video2X · %s" % spec["model"])
                 # Video2X CLI is intentionally invoked as argv, never via a shell.
                 # AI upscaling a whole film can take days on a slow GPU. Audio and subtitles come from the source later.
                 self._run_step([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
                                 "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"]),
-                                "--no-copy-streams", "--no-progress"] + gpu_args, 7 * 86400)
+                                "--no-progress"] + no_copy + gpu_args, 7 * 86400)
             self._check_cancel()
             self._update(status="encoding", stage="finalize", message="Encoding final MKV")
             # Preserve source audio, subtitle streams, metadata and chapters; retain aspect ratio.
