@@ -229,6 +229,10 @@ class RestorationEndToEnd(AppCase):
         job = self.app.restoration.job
         self.assertEqual((job["status"], job["message"], job["error"]), ("cancelled", "Restoration cancelled", ""))
 
+    def test_fast_live_action_profile(self):
+        out = self.restore(self.make("Home (2001).mp4"), "dvd_live_action_fast")
+        self.assertEqual(self.streams(out)["video"]["width"], 1920)
+
     def test_newer_video2x_split_copy_options(self):
         fake = Path(self.tmp) / "bin" / "video2x"
         fake.write_text(VIDEO2X % {"py": sys.executable, "no_copy": ("--no-copy-audio-streams", "--no-copy-subtitle-streams")})

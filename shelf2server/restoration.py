@@ -21,6 +21,8 @@ log = logging.getLogger("shelf2server.restoration")
 ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating", "cancelling")
 PROFILES = {
     "dvd_live_action": {"label": "DVD · Live action", "source": "dvd", "model": "realesrgan-plus", "scale": 4, "native": True},
+    # Much lighter network than realesrgan-plus. Needs a Video2X newer than 6.4.0.
+    "dvd_live_action_fast": {"label": "DVD · Live action (fast)", "source": "dvd", "model": "realesr-generalv3", "scale": 4, "native": True},
     "dvd_animation": {"label": "DVD · Animation", "source": "dvd", "model": "realesr-animevideov3", "scale": 2, "native": True},
     "bluray_live_action": {"label": "Blu-ray · Live action", "source": "bluray", "model": "realesrgan-plus", "scale": 4},
     "bluray_animation": {"label": "Blu-ray · Animation", "source": "bluray", "model": "realesr-animevideov3", "scale": 2},
