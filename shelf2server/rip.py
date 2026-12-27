@@ -535,7 +535,7 @@ class RipService:
         end = time.time() + timeout
         while time.time() < end:
             with self.lock:
-                if not self.job or self.job["status"] not in ACTIVE:
+                if not self.job or (self.job["status"] not in ACTIVE and self.job["finished_at"]):
                     return dict(self.job) if self.job else None
             time.sleep(0.02)
         raise RipError("timed out waiting for the job")
@@ -569,8 +569,8 @@ class RipService:
             self._set(job, status="failed", stage="Failed", error=msg, message=msg)
         finally:
             self._cleanup()
-            self._set(job, finished_at=time.time())
-            with self.lock:
+            with self.lock:     # one step, so wait() never sees a finished job that is missing from history
+                job["finished_at"] = time.time()
                 self.history.append(dict(job))
                 self.history = self.history[-20:]
             self.app.record_job("rip", dict(job))
