@@ -49,6 +49,12 @@ class Web(ApiCase):
             self.assertEqual(c.call("GET", "/metrics", headers={"Host": "evil.example"})[0], 403)
 
 
+    def test_local_server_starts_without_a_name_lookup(self):
+        from shelf2server.web import make_server
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("slow lookup")):
+            make_server(self.app, "127.0.0.1", 0).server_close()
+
+
 class Library(AppCase):
     def test_real_titles_survive_cleaning(self):
         self.assertEqual(clean_title("Uncut Gems")[0], "Uncut Gems")

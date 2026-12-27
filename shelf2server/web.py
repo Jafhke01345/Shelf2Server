@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 import socket
+import socketserver
 import threading
 import time
 import uuid
@@ -1094,7 +1095,9 @@ def _is_ip(host):
 def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
     trusted = trusted or []
     hn = socket.gethostname().lower()
-    own_names = {n for n in (hn, hn + ".local", hn + ".lan", socket.getfqdn().lower()) if n}
+    # Only a network-facing server compares host names. A name lookup can take 30 seconds or more (macOS).
+    fqdn = "" if loopback else socket.getfqdn().lower()
+    own_names = {n for n in (hn, hn + ".local", hn + ".lan", fqdn) if n}
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1423,6 +1426,11 @@ class Server(ThreadingHTTPServer):
         if ":" in addr[0]:
             self.address_family = socket.AF_INET6
         super().__init__(addr, handler)
+
+    def server_bind(self):
+        """Skip HTTPServer's reverse name lookup: it can stall start-up for 30 seconds or more, and nothing uses it."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def process_request(self, request, client_address):
         if not self._slots.acquire(blocking=False):
