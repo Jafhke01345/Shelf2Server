@@ -176,7 +176,7 @@ class TidyService:
     def _need_quiet(self):
         """Moving a file that another job is reading or rewriting can leave two copies or lose track of it."""
         running = self.app.jobs_running()
-        busy = [name for name in ("rip", "subs", "audio", "jfimport") if running.get(name)]
+        busy = [name for name in ("rip", "subs", "audio", "jfimport", "restoration") if running.get(name)]
         if busy:
             raise TidyError("Wait for the %s job to finish first." % busy[0])
 

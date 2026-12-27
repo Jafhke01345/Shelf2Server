@@ -7,7 +7,7 @@ from .cleaning import canonical_upc
 from .db import DuplicateError
 
 COLUMNS = ["upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating", "director",
-           "cast", "plot", "notes", "folder"]
+           "cast", "plot", "notes", "folder", "library_type", "custom_category", "include_in_value"]
 ALIASES = {"tmdb": "tmdb_id", "tmdbid": "tmdb_id", "cast": "cast_names"}
 
 
