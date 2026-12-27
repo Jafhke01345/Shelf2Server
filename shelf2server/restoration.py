@@ -34,7 +34,22 @@ class RestorationError(Exception):
     pass
 
 
-def _run(args, timeout=30, cancel_event=None, process_callback=None):
+def _video2x_progress(text):
+    """(percent, time left) from Video2X's last "frame=12/300 (4.00%); ...; remaining=00:01:05" line."""
+    found = re.findall(r"frame=\d+/\d+ \((\d+(?:\.\d+)?)%\)[^\r\n]*?remaining=(\d+:\d\d:\d\d)", text)
+    return (min(100.0, float(found[-1][0])), found[-1][1]) if found else None
+
+
+def _drain(pipe, tail, on_output):
+    """Read a pipe as it fills, keeping only the end: a days-long job prints a progress line 10 times a second."""
+    for chunk in iter(lambda: pipe.buffer.read1(4096), b""):
+        tail[:] = (tail + chunk)[-4000:]
+        if on_output:
+            on_output(tail.decode("utf-8", "replace"))
+    pipe.close()
+
+
+def _run(args, timeout=30, cancel_event=None, process_callback=None, on_output=None):
     """Run an argv command with bounded polling so long GPU/FFmpeg stages can be cancelled."""
     try:
         p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -43,6 +58,12 @@ def _run(args, timeout=30, cancel_event=None, process_callback=None):
         raise RestorationError("Could not run %s: %s" % (args[0], exc))
     if process_callback:
         process_callback(p)
+    readers, tails = [], (bytearray(), bytearray())
+    if on_output:
+        for pipe, tail, callback in ((p.stdout, tails[0], on_output), (p.stderr, tails[1], None)):
+            readers.append(threading.Thread(target=_drain, args=(pipe, tail, callback), daemon=True))
+            readers[-1].start()
+        p.stdout = p.stderr = None                  # communicate() below now only waits for the exit
     deadline = time.monotonic() + timeout
     try:
         while True:
@@ -67,6 +88,10 @@ def _run(args, timeout=30, cancel_event=None, process_callback=None):
                 break
             except subprocess.TimeoutExpired:
                 continue
+        if readers:
+            for reader in readers:
+                reader.join(5)
+            out, err = (bytes(t).decode("utf-8", "replace") for t in tails)
         if p.returncode:
             raise RestorationError("%s failed: %s" % (Path(args[0]).name, (err or out)[-1200:]))
         return out
@@ -256,8 +281,8 @@ class RestorationService:
         with self.lock:
             self._proc = process
 
-    def _run_step(self, args, timeout=86400):
-        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process)
+    def _run_step(self, args, timeout=86400, on_output=None):
+        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process, on_output=on_output)
 
     def _check_cancel(self):
         if self._cancel.is_set() or self.app.stopping.is_set():
@@ -322,14 +347,20 @@ class RestorationService:
                     no_copy = ["--no-copy-audio-streams", "--no-copy-subtitle-streams"]
                 else:
                     no_copy = ["--no-copy-streams"]
-                self._update(message="Running Video2X · %s" % spec["model"])
+                running = "Running Video2X · %s" % spec["model"]
+                self._update(message=running)
+
+                def progress(text):
+                    found = _video2x_progress(text)
+                    if found:
+                        self._update(percent=found[0], message="%s · %s left" % (running, found[1]))
                 # Video2X CLI is intentionally invoked as argv, never via a shell.
                 # AI upscaling a whole film can take days on a slow GPU. Audio and subtitles come from the source later.
                 self._run_step([self.tools()["video2x"], "-i", str(intermediate), "-o", str(upscaled),
                                 "-p", "realesrgan", "--realesrgan-model", spec["model"], "-s", str(spec["scale"]),
-                                "--no-progress"] + no_copy + gpu_args, 7 * 86400)
+                                ] + no_copy + gpu_args, 7 * 86400, on_output=progress)
             self._check_cancel()
-            self._update(status="encoding", stage="finalize", message="Encoding final MKV")
+            self._update(status="encoding", stage="finalize", percent=0, message="Encoding final MKV")
             # Preserve source audio, subtitle streams, metadata and chapters; retain aspect ratio.
             width = "min(1920,iw*2)" if spec["source"] == "dvd" else "min(3840,iw)"
             # MP4 text subtitles cannot be copied into MKV, so those are converted.

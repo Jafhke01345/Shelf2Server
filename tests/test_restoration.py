@@ -138,6 +138,9 @@ NO_COPY = %(no_copy)r
 if a == ["--help"]:
     print("\\n".join("  %%s  Do not copy" %% o for o in NO_COPY))
     sys.exit(0)
+if "--no-progress" not in a and "-i" in a:
+    for n in (1, 2):
+        print("\\r\\033[Kframe=%%d/2 (%%d.00%%%%); fps=1.00; elapsed=00:00:01; remaining=00:00:0%%d" %% (n, n * 50, 2 - n), end="", flush=True)
 if a == ["--list-devices"]:
     print("0. Fake GPU\\n\\tType: Discrete GPU")
     sys.exit(0)
@@ -201,6 +204,17 @@ class RestorationEndToEnd(AppCase):
         got = self.streams(out)
         self.assertEqual((got["video"]["width"], got["subtitle"]["codec_name"]), (1920, "subrip"))      # DVD profiles target 1920 wide
         self.assertIn("audio", got)
+
+    def test_video2x_progress_reaches_the_job(self):
+        seen, update = [], self.app.restoration._update
+
+        def record(**values):
+            seen.append(values.get("percent"))
+            update(**values)
+
+        with patch.object(self.app.restoration, "_update", record):
+            self.restore(self.make("Home (2001).mp4"))
+        self.assertIn(100.0, seen)
 
     def test_newer_video2x_split_copy_options(self):
         fake = Path(self.tmp) / "bin" / "video2x"
