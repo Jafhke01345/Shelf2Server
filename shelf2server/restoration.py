@@ -40,6 +40,12 @@ def _video2x_progress(text):
     return (min(100.0, float(found[-1][0])), found[-1][1]) if found else None
 
 
+def _without_gpu_dump(text):
+    """Video2X prints a block of "[0 GPU name] ..." capability lines that bury the real error."""
+    kept = "\n".join(line for line in text.splitlines() if not re.match(r"\[\d+ [^\]]+\]", line))
+    return kept.strip() or "it stopped without an error message"
+
+
 def _drain(pipe, tail, on_output):
     """Read a pipe as it fills, keeping only the end: a days-long job prints a progress line 10 times a second."""
     for chunk in iter(lambda: pipe.buffer.read1(4096), b""):
@@ -93,7 +99,7 @@ def _run(args, timeout=30, cancel_event=None, process_callback=None, on_output=N
                 reader.join(5)
             out, err = (bytes(t).decode("utf-8", "replace") for t in tails)
         if p.returncode:
-            raise RestorationError("%s failed: %s" % (Path(args[0]).name, (err or out)[-1200:]))
+            raise RestorationError("%s failed: %s" % (Path(args[0]).name, _without_gpu_dump(err or out)[-1200:]))
         return out
     finally:
         if process_callback:
@@ -412,9 +418,13 @@ class RestorationService:
             self._update(status="done", stage="complete", percent=100, message="Restoration complete",
                          finished_at=time.time(), output=str(output), media=result)
         except Exception as exc:
-            status = "cancelled" if self._cancel.is_set() or "cancelled" in str(exc).lower() else "failed"
-            self._update(status=status, message=str(exc), error=str(exc), finished_at=time.time())
-            log.exception("restoration job %s failed", job["id"])
+            # Cancel kills the running tool, which then looks like a failure. It isn't one.
+            if self._cancel.is_set() or "cancelled" in str(exc).lower():
+                self._update(status="cancelled", message="Restoration cancelled", error="", percent=0, finished_at=time.time())
+                log.info("restoration job %s cancelled", job["id"])
+            else:
+                self._update(status="failed", message=str(exc), error=str(exc), finished_at=time.time())
+                log.exception("restoration job %s failed", job["id"])
             try:
                 partial.unlink()
             except OSError:

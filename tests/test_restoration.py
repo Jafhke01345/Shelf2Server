@@ -216,6 +216,19 @@ class RestorationEndToEnd(AppCase):
             self.restore(self.make("Home (2001).mp4"))
         self.assertIn(100.0, seen)
 
+    def test_cancel_is_not_reported_as_a_failure(self):
+        def killed(args, timeout=86400, on_output=None):
+            if "-i" not in args:
+                return ""
+            self.app.restoration.cancel()
+            raise RestorationError("video2x failed: [0 Some GPU] fp16-p/s/u/a=1/1/1/1")
+
+        with patch.object(self.app.restoration, "_run_step", killed):
+            self.app.restoration.start(str(self.make("Home (2001).mp4")), "dvd_live_action")
+            self.app.restoration._thread.join(60)
+        job = self.app.restoration.job
+        self.assertEqual((job["status"], job["message"], job["error"]), ("cancelled", "Restoration cancelled", ""))
+
     def test_newer_video2x_split_copy_options(self):
         fake = Path(self.tmp) / "bin" / "video2x"
         fake.write_text(VIDEO2X % {"py": sys.executable, "no_copy": ("--no-copy-audio-streams", "--no-copy-subtitle-streams")})
