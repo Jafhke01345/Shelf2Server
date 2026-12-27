@@ -249,9 +249,6 @@ class Api(AudioCase):
         self.assertEqual(self.app.config.get("ffmpeg_path"), "/usr/bin/ffmpeg")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 @unittest.skipUnless(__import__("shutil").which("ffmpeg") and __import__("shutil").which("ffprobe"), "needs real ffmpeg and ffprobe")
 class RealFfmpeg(AudioCase):
@@ -276,3 +273,7 @@ class RealFfmpeg(AudioCase):
         self.assertEqual((streams[2]["codec_name"], streams[2]["channels"], streams[2]["disposition"]["default"]), ("aac", 2, 0))
         self.assertEqual(streams[2]["tags"]["title"], audio.TRACK_TITLE)
         self.assertEqual(list(d.glob("*.part")), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

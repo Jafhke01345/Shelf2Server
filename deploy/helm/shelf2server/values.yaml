@@ -59,7 +59,8 @@ persistence:
 
 # Media folders Jellyfin reads. The pod runs as uid/gid 1000 and must be able to write there.
 # For each folder choose ONE of: existingClaim, hostPath. If neither is set the folder is not mounted
-# (and MOVIES_DIR/TV_DIR are not set, so it can be configured in the Settings page instead).
+# (and MOVIES_DIR/TV_DIR are not set). To choose folders in the Settings page instead, also set
+# env.UPC_LOCK_PATHS to "0": while it is "1" the web UI cannot change any folder or program path.
 media:
   movies:
     mountPath: /movies

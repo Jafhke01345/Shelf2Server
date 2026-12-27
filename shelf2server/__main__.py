@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import sys
 import threading
 import webbrowser
@@ -98,6 +99,9 @@ def main(argv=None):
                 print("Account %s created with role %s." % (args.user, args.role))
             elif not pw:
                 if u:
+                    if u["role"] == "admin" and auth.count_users() > 1 and auth._active_admins(exclude=u["id"]) == 0:
+                        print("Keep at least one active admin.", file=sys.stderr)
+                        return 2
                     auth.db._run("DELETE FROM users WHERE id=?", (u["id"],))
                 print("Account %s removed." % args.user)
             elif u:
@@ -124,11 +128,16 @@ def main(argv=None):
         logging.getLogger("shelf2server").warning("No accounts yet; setup code for the first password: %s", app.setup_token)
 
     server = make_server(app, args.host, args.port)
-    url = "http://%s:%d/" % ("localhost" if loopback else args.host, args.port)
+    url = "http://%s:%d/" % ("localhost" if loopback else "[%s]" % args.host if ":" in args.host else args.host, args.port)
     logging.getLogger("shelf2server").info("Shelf2Server %s ready at %s (data in %s)", __version__, url, app.data_dir)
     print("\nShelf2Server is running. Open %s\nPress Ctrl+C to stop.\n" % url)
     if args.open:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    def on_term(signum, frame):
+        raise KeyboardInterrupt      # `docker stop` gets the same clean shutdown as Ctrl+C
+
+    if threading.current_thread() is threading.main_thread():
+        signal.signal(signal.SIGTERM, on_term)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

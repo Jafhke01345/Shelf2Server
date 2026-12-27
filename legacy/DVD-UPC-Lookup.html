@@ -244,7 +244,7 @@ function copy(t){navigator.clipboard.writeText(t).then(()=>say('Copied.','ok'),(
 $('save').onclick=()=>{
   if(!$('title').value.trim()){say('There is no title to save.','bad');return}
   const rec={upc:($('upc').value.replace(/\D/g,'')),title:$('title').value.trim(),year:$('year').value.trim(),tmdb:$('tmdb').value.trim(),runtime:$('runtime').value,genres:$('genres').value,rating:$('rating').value,director:$('director').value,cast:$('cast').value,plot:$('plot').value,folder:$('folder').textContent};
-  list=list.filter(x=>x.upc!==rec.upc);list.unshift(rec);store.set('dvdlist',list);render();
+  list=list.filter(x=>!rec.upc||x.upc!==rec.upc);list.unshift(rec);store.set('dvdlist',list);render();
   $('result').hidden=true;$('upc').value='';$('upc').focus();say('Added "'+rec.title+'". Ready for the next disc.','ok');
 };
 function render(){

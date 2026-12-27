@@ -270,6 +270,14 @@ class Database:
     def find_disc_by_tmdb(self, kind, tmdb_id):
         return self._one("SELECT * FROM discs WHERE kind=? AND tmdb_id=?", (kind, tmdb_id))
 
+    def find_disc_without_upc(self, data):
+        """The barcode-less disc an imported row refers to: same kind and TMDB id, else same title and year."""
+        d = self._clean_disc(data)
+        if d["tmdb_id"]:
+            return self._one("SELECT * FROM discs WHERE upc IS NULL AND kind=? AND tmdb_id=?", (d["kind"], d["tmdb_id"]))
+        return self._one("SELECT * FROM discs WHERE upc IS NULL AND tmdb_id IS NULL AND kind=? AND title=? AND year=?",
+                         (d["kind"], d["title"], d["year"]))
+
     def update_disc(self, disc_id, data):
         cur = self.get_disc(disc_id)
         if not cur:
@@ -341,11 +349,13 @@ class Database:
         return self._all("SELECT id,title,year,pending_mkv,ripped_at FROM discs "
                          "WHERE ripped_at IS NOT NULL AND converted_at IS NULL ORDER BY ripped_at")
 
-    def set_jellyfin_flags(self, present):
+    def set_jellyfin_flags(self, present, kinds=("movie", "tv")):
         """present: set of (kind, tmdb_id) that Jellyfin already has."""
         with self._lock:
             rows = self.conn.execute("SELECT id,kind,tmdb_id,in_jellyfin FROM discs").fetchall()
             for r in rows:
+                if r["kind"] not in kinds:
+                    continue        # this caller did not ask Jellyfin about that kind
                 flag = 1 if (r["kind"], r["tmdb_id"]) in present else 0
                 if flag != r["in_jellyfin"]:
                     self.conn.execute("UPDATE discs SET in_jellyfin=? WHERE id=?", (flag, r["id"]))

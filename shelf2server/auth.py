@@ -104,6 +104,7 @@ class Auth:
     def __init__(self, db, env_password=None, legacy_hash=""):
         self.db = db
         self._lock = threading.Lock()
+        self._reserve_lock = threading.Lock()
         self._fails = {}
         self._seen = {}
         self.env_managed = bool(env_password)
@@ -238,6 +239,8 @@ class Auth:
 
     def set_own_password(self, uid, current, new, keep_token=None):
         u = self.get_user(uid)
+        if u["source"] != "local":
+            raise AuthError("Your sign-in is managed by your SSO provider", 409)
         if self.env_managed and u["username"].lower() == "admin":
             raise AuthError("The password is set by the UPC_PASSWORD environment variable.", 409)
         if u["password_hash"] and not verify_password(current or "", u["password_hash"]):
@@ -248,6 +251,19 @@ class Auth:
     def check_user_password(self, uid, password):
         u = self.get_user(uid)
         return bool(u and u["password_hash"] and verify_password(password or "", u["password_hash"]))
+
+    def check_user_password_limited(self, uid, password, ip):
+        """True or False like check_user_password, or None when there have been too many wrong tries."""
+        u = self.get_user(uid)
+        if not u:
+            return False
+        attempt = self._reserve(ip, "reauth:" + u["username"])
+        if attempt is None:
+            return None
+        ok = self.check_user_password(uid, password)
+        if ok:
+            self._release(ip, "reauth:" + u["username"], attempt)
+        return ok
 
     # -- MFA -------------------------------------------------------------------
     def mfa_enable(self, uid, secret, code):
@@ -280,6 +296,22 @@ class Auth:
             ip_total = sum(1 for k, v in self._fails.items() if k.startswith(ip + "|") for t in v if t > cutoff)
             return len(recent) >= THROTTLE_MAX or ip_total >= THROTTLE_MAX * 6
 
+    def _reserve(self, ip, username):
+        """Count an attempt before the slow password check, so parallel guesses cannot all slip past the limit."""
+        with self._reserve_lock:
+            if self.throttled(ip, username):
+                return None
+            stamp = time.time()
+            with self._lock:
+                self._fails.setdefault(self._key(ip, username), []).append(stamp)
+            return stamp
+
+    def _release(self, ip, username, stamp):
+        with self._lock:
+            tries = self._fails.get(self._key(ip, username), [])
+            if stamp in tries:
+                tries.remove(stamp)
+
     def failed(self, ip, username=""):
         with self._lock:
             self._fails.setdefault(self._key(ip, username), []).append(time.time())
@@ -288,19 +320,20 @@ class Auth:
     def login(self, ip, password, username="", code="", user_agent=""):
         """Returns (status, token, user). status: ok | throttled | wrong | mfa."""
         username = (username or "admin").strip()
-        if self.throttled(ip, username):
+        attempt = self._reserve(ip, username)
+        if attempt is None:
             return "throttled", None, None
         u = self.get_user_by_name(username)
         ok = verify_password(password or "", u["password_hash"] if u and u["password_hash"] else _DUMMY_HASH)
         if not ok or not u or u["disabled"]:
-            self.failed(ip, username)
-            return "wrong", None, None
+            return "wrong", None, None            # the reserved attempt stays counted
         if u["totp_secret"]:
             if not code:
+                self._release(ip, username, attempt)
                 return "mfa", None, u
             if not totp_verify(u["totp_secret"], code):
-                self.failed(ip, username)
                 return "wrong", None, None
+        self._release(ip, username, attempt)
         return "ok", self.start_session(u["id"], ip, user_agent), u
 
     def start_session(self, uid, ip="", user_agent=""):

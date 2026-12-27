@@ -89,7 +89,9 @@ class SubsService:
         self.work = threading.Lock()      # one extraction at a time
         self.job = None
         self._proc = None
-        self._cancel = False
+        self._cancel = False              # stops the extraction running now
+        self._batch_cancel = False        # stops the batch, even between two movies
+        self._current = None
         self._thread = None
 
     # -- tools -------------------------------------------------------------------
@@ -117,9 +119,14 @@ class SubsService:
         return {"tools": self.tools_public(), "auto": bool(self.app.config.get("subs_auto")), "job": job}
 
     # -- process control ----------------------------------------------------------------
-    def cancel(self):
+    def cancel(self, disc_id=None):
+        """Stop everything, or only the given movie's extraction."""
         with self.lock:
+            if disc_id is not None and self._current != disc_id:
+                return False
             self._cancel = True
+            if disc_id is None:
+                self._batch_cancel = True
             if self._proc:
                 try:
                     self._proc.terminate()
@@ -208,6 +215,8 @@ class SubsService:
             if not got:
                 return "none", ("The video has subtitle tracks, but none are English." if any_sub
                                 else "The video has no subtitle track" + ("" if t["ccextractor"] else " (install ccextractor to try closed captions)") + "."), ""
+        elif track["forced"]:
+            return "none", "The only English subtitle track is a forced one (foreign-language lines), so it was not used.", ""
         else:
             kind = kind_of(track["codec"])
             if kind == "srt":
@@ -251,14 +260,15 @@ class SubsService:
         return out if out.is_file() and out.stat().st_size > 20 else None
 
     # -- one disc / batches ----------------------------------------------------------------------
-    def run_for_disc(self, disc_id, video=None):
+    def run_for_disc(self, disc_id, video=None, batch=False, stop=None):
         """Extract for one disc and record the result. Never raises; returns (state, note)."""
         disc = self.app.db.get_disc(disc_id)
         if not disc:
             return "failed", "Movie not found"
         with self.work:
             with self.lock:
-                self._cancel = False
+                self._cancel = bool((batch and self._batch_cancel) or (stop and stop()))
+                self._current = disc_id
             try:
                 path = Path(video) if video else self.video_for(disc)
                 if not path:
@@ -272,6 +282,8 @@ class SubsService:
             except Exception as exc:                      # a bad file must never stop the pipeline
                 log.exception("subtitle extraction failed")
                 state, note = "failed", "Unexpected error: %s" % exc
+        with self.lock:
+            self._current = None
         self.app.db.mark_subs(disc_id, state == "done", note)
         return state, note
 
@@ -279,6 +291,8 @@ class SubsService:
         """Run in the background for the given discs, or for every movie still waiting for subtitles."""
         if not self.available():
             raise SubsError("MKVToolNix (mkvmerge and mkvextract) was not found. Install it or set its path in Settings.")
+        if self.app.tidy.active():
+            raise SubsError("Wait for the folder cleanup to finish first.")
         with self.lock:
             if self.job and self.job["status"] == "running":
                 raise SubsError("Subtitle extraction is already running")
@@ -288,7 +302,7 @@ class SubsService:
             self.job = {"status": "running", "total": len(ids), "index": 0, "current": "", "added": 0, "none": 0,
                         "failed": 0, "problems": [], "started_at": time.time(), "finished_at": None,
                         "started_by": self.app.current_username()}
-            self._cancel = False
+            self._batch_cancel = False
             self._thread = threading.Thread(target=self._run, args=(ids,), name="subs", daemon=True)
             self._thread.start()
         return self.status()
@@ -300,13 +314,13 @@ class SubsService:
                 if not disc:
                     continue
                 with self.lock:
-                    if self._cancel:
+                    if self._batch_cancel:
                         self.job["status"] = "cancelled"
                         break
                     self.job.update(index=n, current=disc["title"])
-                state, note = self.run_for_disc(i)
+                state, note = self.run_for_disc(i, batch=True)
                 with self.lock:
-                    if self._cancel and state == "failed" and note == "Cancelled":
+                    if self._batch_cancel and state == "failed" and note == "Cancelled":
                         self.job["status"] = "cancelled"
                         break
                     if state == "done":

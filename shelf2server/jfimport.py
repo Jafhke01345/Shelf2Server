@@ -4,6 +4,7 @@ Rules: only the folder the movie already lives in is touched; video files are ne
 existing .nfo files and poster/folder/cover images are left exactly as they are."""
 import logging
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -22,6 +23,17 @@ def _videos(folder):
         return [p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXT]
     except OSError:
         return []
+
+
+VERSION_SUFFIX = re.compile(r" - (?:[^-]*(?:\d{3,4}p|\b4k\b|\bcut\b|edition|extended|theatrical|unrated|remaster)[^-]*|(?:cd|dvd|disc|part) ?\d+|\[[^\]]*\])$", re.I)
+
+
+def _movie_of(stem, folder_name):
+    """Which movie a video file is: versions and parts of one movie give the same answer."""
+    stem, folder = stem.strip().lower(), folder_name.strip().lower()
+    if stem == folder or stem.startswith(folder + " - "):
+        return folder
+    return VERSION_SUFFIX.sub("", stem)
 
 
 def movie_folder(path, movies_dir):
@@ -51,7 +63,7 @@ def movie_folder(path, movies_dir):
             if root and d.resolve() == root:
                 return None, "The video sits loose in the Movies folder, not in its own movie folder"
             vids = _videos(d)
-            stems = {v.stem.split(" - ")[0].strip().lower() for v in vids}
+            stems = {_movie_of(v.stem, d.name) for v in vids}
             if not vids and not (d / "BDMV").is_dir() and not (d / "VIDEO_TS").is_dir():
                 continue
             if len(stems) > 1:
@@ -145,7 +157,7 @@ class JellyfinImport:
                 self._problem(job, label, str(exc))
             except ExportError as exc:
                 self._problem(job, label, str(exc))
-        app.db.set_jellyfin_flags(present)
+        app.db.set_jellyfin_flags(present, kinds=("movie",))
         self._set(job, done=len(movies))
 
     def _one(self, job, tmdb, movies_dir, m, label, present):

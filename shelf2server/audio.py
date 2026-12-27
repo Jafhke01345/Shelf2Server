@@ -77,6 +77,7 @@ class AudioService:
         self.job = None
         self._proc = None
         self._cancel = False
+        self._batch_cancel = False
         self._thread = None
 
     # -- tools -------------------------------------------------------------------
@@ -112,6 +113,7 @@ class AudioService:
     def cancel(self):
         with self.lock:
             self._cancel = True
+            self._batch_cancel = True
             if self._proc:
                 try:
                     self._proc.terminate()
@@ -168,7 +170,8 @@ class AudioService:
             return "none", "This video has no audio track."
         if is_normalized(streams):
             return "done", "This file already has a normalized track."
-        size = video.stat().st_size
+        before = video.stat()
+        size = before.st_size
         free = shutil.disk_usage(str(video.parent)).free
         if free < size * 1.1 + 50_000_000:
             return "failed", "Not enough free space beside the movie: it needs about %d MB." % ((size * 1.1) // 1_000_000)
@@ -180,6 +183,9 @@ class AudioService:
             after = self._probe(t["ffprobe"], part)
             if len(after) != len(streams) + 1 or not is_normalized(after):
                 raise AudioError("The new file did not contain the normalized track, so your original was left alone.")
+            now = video.stat() if video.is_file() else None
+            if not now or (now.st_size, now.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+                raise AudioError("The movie was moved or changed while this ran, so it was left alone.")
             os.replace(str(part), str(video))
         finally:
             try:
@@ -188,14 +194,14 @@ class AudioService:
                 pass
         return "done", "Added a stereo AAC track normalized to -16 LUFS. Pick it in the player's audio menu."
 
-    def run_for_disc(self, disc_id):
+    def run_for_disc(self, disc_id, batch=False):
         """Never raises; returns (state, note) and records it."""
         disc = self.app.db.get_disc(disc_id)
         if not disc:
             return "failed", "Movie not found"
         with self.work:
             with self.lock:
-                self._cancel = False
+                self._cancel = batch and self._batch_cancel
             try:
                 self._need()
                 path = self.video_for(disc)
@@ -216,6 +222,8 @@ class AudioService:
 
     def start(self, disc_ids=None):
         self._need()
+        if self.app.tidy.active():
+            raise AudioError("Wait for the folder cleanup to finish first.")
         with self.lock:
             if self.job and self.job["status"] == "running":
                 raise AudioError("Audio normalization is already running")
@@ -224,7 +232,7 @@ class AudioService:
                 raise AudioError("No converted movies are waiting for audio normalization")
             self.job = {"status": "running", "total": len(ids), "index": 0, "current": "", "added": 0, "none": 0, "failed": 0,
                         "problems": [], "started_at": time.time(), "finished_at": None, "started_by": self.app.current_username()}
-            self._cancel = False
+            self._batch_cancel = False
             self._thread = threading.Thread(target=self._run, args=(ids,), name="audio", daemon=True)
             self._thread.start()
         return self.status()
@@ -236,13 +244,13 @@ class AudioService:
                 if not disc:
                     continue
                 with self.lock:
-                    if self._cancel:
+                    if self._batch_cancel:
                         self.job["status"] = "cancelled"
                         break
                     self.job.update(index=n, current=disc["title"])
-                state, note = self.run_for_disc(i)
+                state, note = self.run_for_disc(i, batch=True)
                 with self.lock:
-                    if self._cancel and state == "failed" and note == "Cancelled":
+                    if self._batch_cancel and state == "failed" and note == "Cancelled":
                         self.job["status"] = "cancelled"
                         break
                     if state == "done":

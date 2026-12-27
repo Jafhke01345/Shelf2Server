@@ -299,10 +299,6 @@ class Api(TidyCase):
         st, body, _ = self.c.call("POST", "/api/tidy/start", {})
         self.assertEqual(st, 400); self.assertIn("Movies folder", body["error"])
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_post_bodies_are_consumed_on_a_kept_alive_connection(self):
         import http.client
         self.touch("Beetlejuice (1988).mkv")
@@ -315,3 +311,7 @@ if __name__ == "__main__":
             r = conn.getresponse(); r.read()
             self.assertEqual(r.status, 200, path)
         conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

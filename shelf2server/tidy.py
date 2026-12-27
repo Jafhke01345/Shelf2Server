@@ -169,8 +169,21 @@ class TidyService:
             raise TidyError("The Movies folder is not writable.")
         return Path(d)
 
+    def active(self):
+        with self.lock:
+            return bool(self.job and self.job["status"] in ("scanning", "matching", "applying"))
+
+    def _need_quiet(self):
+        """Moving a file that another job is reading or rewriting can leave two copies or lose track of it."""
+        running = self.app.jobs_running()
+        busy = [name for name in ("rip", "subs", "audio", "jfimport") if running.get(name)]
+        if busy:
+            raise TidyError("Wait for the %s job to finish first." % busy[0])
+
     def start(self, apply=False):
         root = self._root()
+        if apply:
+            self._need_quiet()
         if not self.app.config.get("tmdb_api_key"):
             raise TidyError("Add your TMDB key in Settings first. It is used to name the folders.")
         with self.lock:
@@ -186,6 +199,7 @@ class TidyService:
 
     def apply(self):
         root = self._root()
+        self._need_quiet()
         with self.lock:
             if not self.job or self.job["status"] != "ready":
                 raise TidyError("Preview the cleanup first.")
@@ -363,6 +377,7 @@ class TidyService:
             plan = [g for g in self.plan if g["status"] == "move"]
             self.job.update(status="applying", message="Moving files", total=sum(len(g["moves"]) for g in plan), done=0)
         log_moves, created, touched, problems, moved_files, moved_movies = [], [], set(), [], 0, 0
+        undo_path = self._new_undo_path()
         for g in plan:
             with self.lock:
                 if self._cancel:
@@ -394,6 +409,7 @@ class TidyService:
                         problems.append("%s: could not move %s (%s)" % (g["title"], src.name, exc.strerror or exc))
                         continue
                 log_moves.append({"from": str(src), "to": str(dest)})
+                self._write_undo(root, log_moves, created, [], undo_path)    # after every move: a crash stays undoable
                 touched.add(src.parent)
                 did += 1
                 moved_files += 1
@@ -410,7 +426,7 @@ class TidyService:
                     pass
         removed = self._remove_empty(root, touched)
         if log_moves:
-            self._write_undo(root, log_moves, created, removed)
+            self._write_undo(root, log_moves, created, removed, undo_path)
         with self.lock:
             self.job.update(status="done", moved=moved_movies, files=moved_files, finished_at=time.time(), problems=problems[:60],
                             message="Moved %d files into %d movie folders" % (moved_files, moved_movies))
@@ -431,13 +447,23 @@ class TidyService:
                 cur = cur.parent
         return removed
 
-    def _write_undo(self, root, moves, created, removed):
+    def _new_undo_path(self):
+        d = self.undo_dir()
+        stamp, n = time.strftime("%Y%m%d-%H%M%S"), 1
+        path = d / ("undo-%s.json" % stamp)
+        while path.exists() or path.with_suffix(".undone").exists():
+            n += 1
+            path = d / ("undo-%s-%d.json" % (stamp, n))
+        return path
+
+    def _write_undo(self, root, moves, created, removed, path=None):
+        path = path or self._new_undo_path()
         d = self.undo_dir()
         d.mkdir(parents=True, exist_ok=True)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        path = d / ("undo-%s.json" % stamp)
-        path.write_text(json.dumps({"when": time.strftime("%Y-%m-%d %H:%M:%S"), "movies_dir": str(root), "moves": moves,
-                                    "created": created, "removed": removed}, indent=1), encoding="utf-8")
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"when": time.strftime("%Y-%m-%d %H:%M:%S"), "movies_dir": str(root), "moves": moves,
+                                   "created": created, "removed": removed}, indent=1), encoding="utf-8")
+        os.replace(str(tmp), str(path))
         for old in sorted(d.glob("undo-*.json"))[:-UNDO_KEEP]:
             try:
                 old.unlink()
@@ -453,12 +479,15 @@ class TidyService:
         files = sorted(d.glob("undo-*.json")) if d.is_dir() else []
         if not files:
             raise TidyError("There is nothing to undo.")
-        root = self._root()
+        self._need_quiet()
         data = json.loads(files[-1].read_text(encoding="utf-8"))
+        root = Path(data.get("movies_dir") or self._root())     # where that cleanup ran, even if Settings changed
+        if not root.is_dir():
+            raise TidyError("The folder that was tidied is not available: %s" % root)
         for p in data.get("removed", []):
             if _inside(root, Path(p)):
                 Path(p).mkdir(parents=True, exist_ok=True)
-        restored, left = 0, []
+        restored, left, retry = 0, [], []
         for m in reversed(data["moves"]):
             src, dest = Path(m["to"]), Path(m["from"])
             if not (_inside(root, src) and _inside(root, dest)):
@@ -468,12 +497,18 @@ class TidyService:
                 continue
             if dest.exists():
                 left.append("%s: the original place is taken" % dest.name)
+                retry.append(m)
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
             try:
-                os.rename(str(src), str(dest))
-            except OSError:
-                shutil.move(str(src), str(dest))
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.rename(str(src), str(dest))
+                except OSError:
+                    shutil.move(str(src), str(dest))
+            except OSError as exc:
+                left.append("%s: could not be moved back (%s)" % (src.name, exc.strerror or exc))
+                retry.append(m)
+                continue
             if dest.suffix.lower() in VIDEO_EXT:
                 self.app.db.repoint_video(str(src), str(dest))
             restored += 1
@@ -483,7 +518,10 @@ class TidyService:
                     Path(c).rmdir()
             except OSError:
                 pass
-        files[-1].rename(files[-1].with_suffix(".undone"))
+        if retry:       # keep what can still be put back, so Undo can be tried again
+            self._write_undo(root, list(reversed(retry)), data.get("created", []), [], files[-1])
+        else:
+            files[-1].rename(files[-1].with_suffix(".undone"))
         with self.lock:
             self.job = {"status": "undone", "message": "Put back %d files" % restored, "problems": left[:60], "files": restored, "finished_at": time.time(),
                         "total": 0, "done": 0, "movies": 0, "to_move": 0, "skipped": 0, "organized": 0, "moved": 0, "auto_apply": False, "error": "", "started_at": time.time()}

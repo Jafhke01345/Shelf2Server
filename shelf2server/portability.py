@@ -1,6 +1,7 @@
 """CSV export/import. Import also understands the CSV from the original single-page tool."""
 import csv
 import io
+import re
 
 from .cleaning import canonical_upc
 from .db import DuplicateError
@@ -13,7 +14,8 @@ ALIASES = {"tmdb": "tmdb_id", "tmdbid": "tmdb_id", "cast": "cast_names"}
 def _safe_cell(v):
     """Stop spreadsheet apps treating a cell as a formula."""
     s = "" if v is None else str(v)
-    return "'" + s if s[:1] in ("=", "+", "@") or (s[:1] == "-" and not s[1:2].isdigit()) else s
+    risky = s[:1] in ("=", "+", "@", "\t", "\r") or (s[:1] == "-" and not re.fullmatch(r"-\d+(\.\d+)?", s))
+    return "'" + s if risky else s
 
 
 def export_csv(discs):
@@ -24,7 +26,7 @@ def export_csv(discs):
         row = []
         for c in COLUMNS:
             v = d.get("cast_names" if c == "cast" else c)
-            row.append(_safe_cell(v) if c not in ("upc", "tmdb_id") else ("" if v is None else v))
+            row.append(_safe_cell(v))
         w.writerow(row)
     return out.getvalue()
 
@@ -49,7 +51,12 @@ def import_csv(db, text):
             rec[key] = val
         rec["upc"] = canonical_upc(rec.get("upc", "")) or None
         try:
-            _, created = db.upsert_disc(rec)
+            same = None if rec["upc"] else db.find_disc_without_upc(rec)
+            if same:
+                db.update_disc(same["id"], dict(rec, upc=None))
+                created = False
+            else:
+                _, created = db.upsert_disc(rec)
             added, updated = (added + 1, updated) if created else (added, updated + 1)
         except (ValueError, DuplicateError) as exc:
             errors.append("Row %d: %s" % (n, exc))

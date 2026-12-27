@@ -48,12 +48,12 @@ async function api(path, { method = 'GET', body, raw, reauth } = {}) {
 }
 function askPassword(message) {
   return new Promise(res => {
-    const d = $('#dlg'), i = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your password' });
-    const done = v => { d.onclose = null; d.close(); res(v); };
+    const d = h('dialog'), i = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Your password' });
+    const done = v => { d.onclose = null; d.close(); d.remove(); res(v); };
     d.replaceChildren(h('form', { onsubmit: e => { e.preventDefault(); done(i.value); } }, h('p', {}, message), i,
       h('div', { class: 'row sp' }, h('button', { type: 'button', onclick: () => done('') }, 'Cancel'), h('button', { class: 'primary', type: 'submit' }, 'Confirm'))));
-    d.onclose = () => res('');
-    d.showModal(); i.focus();
+    d.onclose = () => { d.remove(); res(''); };
+    document.body.append(d); d.showModal(); i.focus();
   });
 }
 const isAdmin = () => !S.me || S.me.role === 'admin';
@@ -81,16 +81,23 @@ function beep(kind) {
 }
 function ask(message, okLabel = 'OK', danger = false) {
   return new Promise(res => {
-    const d = $('#dlg');
+    const d = h('dialog');
+    const done = v => { d.onclose = null; d.close(); d.remove(); res(v); };
     d.replaceChildren(h('p', {}, message), h('div', { class: 'row sp' },
-      h('button', { onclick: () => { d.close(); res(false); } }, 'Cancel'),
-      h('button', { class: danger ? 'danger' : 'primary', onclick: () => { d.close(); res(true); } }, okLabel)));
-    d.onclose = () => res(false);
-    d.showModal();
+      h('button', { onclick: () => done(false) }, 'Cancel'),
+      h('button', { class: danger ? 'danger' : 'primary', onclick: () => done(true) }, okLabel)));
+    d.onclose = () => { d.remove(); res(false); };
+    document.body.append(d); d.showModal();
   });
 }
 function checkDigitOk(c) {
   if (![8, 12, 13].includes(c.length)) return true;
+  if (c.length === 8 && (c[0] === '0' || c[0] === '1')) {       // UPC-E: check the expanded UPC-A form
+    const x = c.slice(1, 7), l = x[5];
+    const body = '012'.includes(l) ? x.slice(0, 2) + l + '0000' + x.slice(2, 5) : l === '3' ? x.slice(0, 3) + '00000' + x.slice(3, 5)
+      : l === '4' ? x.slice(0, 4) + '00000' + x[4] : x.slice(0, 5) + '0000' + l;
+    if (checkDigitOk(c[0] + body + c[7])) return true;
+  }
   const d = c.split('').map(Number), chk = d.pop();
   let sum = 0, w = 3;
   for (let i = d.length - 1; i >= 0; i--, w = 4 - w) sum += d[i] * w;
@@ -113,7 +120,7 @@ async function runAudio(id, after) {
   await api('/api/audio/start', { method: 'POST', body: { disc_id: id } });
   toast('Normalizing audio. This can take several minutes.');
   const tick = async () => {
-    let j; try { j = (await api('/api/audio')).job; } catch (e) { return; }
+    let j; try { j = (await api('/api/audio')).job; } catch (e) { if (!$('#app').hidden) setTimeout(tick, 5000); return; }
     if (j && j.status === 'running') { setTimeout(tick, 2000); return; }
     const bad = j && (j.failed || j.none) ? (j.problems[0] || 'Could not add the track') : '';
     toast(bad || 'Normalized audio track added', bad ? 'bad' : 'ok'); if (after) after(j);
@@ -124,7 +131,13 @@ const kindWord = k => k === 'sold' ? 'sold' : 'asking';
 const label = d => d.title + (d.year ? ' (' + d.year + ')' : '');
 
 /* ---------- auth + boot ---------- */
-function showLogin() { $('#app').hidden = true; $('#login').hidden = false; ($('#user').value ? $('#pw') : $('#user')).focus(); clearTimeout(S.timer); if (S.es) { S.es.close(); S.es = null; } }
+function showLogin() {
+  const first = $('#login').hidden || !$('#login').contains(document.activeElement);
+  $('#app').hidden = true; $('#login').hidden = false;
+  if (first) ($('#user').value ? $('#pw') : $('#user')).focus();
+  for (const k of ['timer', 'jfPillTimer', 'ripTimer', 'hardwareTimer', 'priceTimer', 'audioTimer', 'jfTimer', 'tidyTimer']) clearTimeout(S[k]);
+  if (S.es) { S.es.close(); S.es = null; }
+}
 $('#loginform').addEventListener('submit', async e => {
   e.preventDefault();
   const body = { username: $('#user').value.trim() || 'admin', password: $('#pw').value };
@@ -159,12 +172,13 @@ function live() {
   const es = new EventSource('/api/events'); S.es = es;
   es.addEventListener('state', ev => {
     let d; try { d = JSON.parse(ev.data); } catch (e) { return; }
-    const changed = JSON.stringify(d.scans) !== JSON.stringify(S.counts) || JSON.stringify(d.stats) !== JSON.stringify(S.stats);
+    const canon = o => JSON.stringify(o || {}, Object.keys(o || {}).sort());     // key order differs between endpoints
+    const changed = canon(d.scans) !== canon(S.counts) || canon(d.stats) !== canon(S.stats);
     S.live = d; S.liveAt = Date.now();
     if (changed) poll(true);
     if (d.autorip && d.autorip.last && d.autorip.last !== S.autoripLast) { if (S.autoripLast !== undefined) toast(d.autorip.last); S.autoripLast = d.autorip.last; }
   });
-  es.onerror = () => { es.close(); S.es = null; setTimeout(live, 10000); };
+  es.onerror = () => { es.close(); S.es = null; setTimeout(() => { if (!$('#app').hidden) live(); }, 10000); };
 }
 function updateBadge() {
   const n = (S.counts.review || 0) + (S.counts.failed || 0);
@@ -181,7 +195,8 @@ function setJfPill(r) {
 async function refreshJfPill() {
   clearTimeout(S.jfPillTimer);
   try { setJfPill(await api('/api/jellyfin/status')); } catch (e) { setPill('#pill-jf', 'bad', 'Jellyfin problem'); }
-  S.jfPillTimer = setTimeout(refreshJfPill, 60000);
+  clearTimeout(S.jfPillTimer);
+  if (!$('#app').hidden) S.jfPillTimer = setTimeout(refreshJfPill, 60000);
 }
 function updateScanPill() {
   const n = (S.scans || []).filter(s => s.status === 'queued' || s.status === 'working').length;
@@ -229,13 +244,15 @@ async function poll(now) {
   } catch (e) { /* offline or signed out: try again later */ }
   const busy = S.scans.some(s => s.status === 'queued' || s.status === 'working');
   const streaming = S.es && S.liveAt && Date.now() - S.liveAt < 30000;
-  S.timer = setTimeout(poll, busy ? 1000 : streaming ? 20000 : 4000);
+  clearTimeout(S.timer);      // overlapping calls must leave only one timer behind
+  if (!$('#app').hidden) S.timer = setTimeout(poll, busy ? 1000 : streaming ? 20000 : 4000);
 }
 
 /* ---------- router ---------- */
 const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
+  S.nav = (S.nav || 0) + 1;
   clearTimeout(S.ripTimer); clearTimeout(S.hardwareTimer); clearTimeout(S.priceTimer); clearTimeout(S.audioTimer); S.statHosts = [];
   S.view = VIEWS[name] && !(name === 'rip' && !S.rip.makemkv) ? name : 'scan';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.view === (S.view === 'movie' ? 'library' : S.view)));
@@ -280,7 +297,7 @@ async function extractOne(id, done) {
   toast('Looking for English subtitles…');
   for (let i = 0; i < 7200; i++) {
     await new Promise(r => setTimeout(r, 800));
-    const s = await api('/api/subs');
+    let s; try { s = await api('/api/subs'); } catch (e) { if ($('#app').hidden) return; continue; }
     if (!s.job || s.job.status !== 'running') {
       const j = s.job; poll();
       if (j && j.added) toast('English subtitles added', 'ok'); else toast(j && j.problems[0] ? j.problems[0] : 'Nothing was added', 'bad');
@@ -295,7 +312,7 @@ function subsCard() {
   auto.onchange = guard(async () => { await api('/api/config', { method: 'PUT', body: { subs_auto: auto.checked } }); });
   async function draw() {
     clearTimeout(timer);
-    let s; try { s = await api('/api/subs'); } catch (e) { return; }
+    let s; try { s = await api('/api/subs'); } catch (e) { if (!$('#app').hidden && host.isConnected) timer = setTimeout(draw, 5000); return; }
     if (!host.isConnected) return;
     const t = s.tools, j = s.job, running = !!(j && j.status === 'running'), n = (S.stats || {}).needs_subs || 0;
     auto.checked = !!s.auto;
@@ -348,12 +365,17 @@ function presetHint(pr, name) { return (pr.popular.find(p => p.name === name) ||
 async function viewRip() {
   const [st, dd, pr] = await Promise.all([api('/api/rip'), api('/api/discs?' + new URLSearchParams({ kind: 'movie', sort: 'title', order: 'asc', per: 200 })),
     api('/api/rip/presets').catch(() => ({ presets: [], popular: [] }))]);
+  // The library can be longer than one page: make sure the movie that was asked for is in the list.
+  if (S.ripDisc && !dd.discs.some(d => d.id === S.ripDisc)) {
+    try { const one = await api('/api/discs/' + S.ripDisc); if (one.kind === 'movie') dd.discs.unshift(one); }
+    catch (e) { S.ripDisc = null; }
+  }
   if (S.view !== 'rip') return;
   const hasHb = st.tools.handbrake;
   const R = { title: null, wasActive: !!(st.job && RIP_ACTIVE.includes(st.job.status)), mode: hasHb && !st.defaults.remux_only ? 'preset' : 'keep' };
   const discSel = h('select', { 'aria-label': 'Library movie' }, dd.discs.map(d => h('option', { value: d.id }, d.title + (d.year ? ' (' + d.year + ')' : '') + (d.converted_at ? ' — done' : d.ripped_at ? ' — ripped, needs convert' : ''))));
   if (S.ripDisc && dd.discs.some(d => d.id === S.ripDisc)) discSel.value = S.ripDisc;
-  discSel.onchange = () => { S.ripDisc = Number(discSel.value); };
+  discSel.onchange = () => { S.ripDisc = Number(discSel.value); clearTitle(); };
   const driveSel = h('select', { 'aria-label': 'Drive' }), driveMsg = h('p', { class: 'muted small', role: 'status' }), titlesBox = h('div');
   const presetSel = h('select', { 'aria-label': 'HandBrake preset' }), hint = h('p', { class: 'small muted' });
   fillPresetSelect(presetSel, pr, st.defaults.preset); hint.textContent = presetHint(pr, presetSel.value);
@@ -379,7 +401,13 @@ async function viewRip() {
   }
   custom.oninput = () => { if (R.mode === 'custom') setMode('custom'); };
 
+  // A title number belongs to one disc in one drive; never send it after either changes.
+  function clearTitle() { R.title = null; titlesBox.replaceChildren(); }
+  driveSel.onchange = clearTitle;
+  const driveNo = () => driveSel.value === '' ? undefined : Number(driveSel.value);     // undefined: the saved drive
+
   async function loadDrives() {
+    clearTitle();
     driveMsg.textContent = 'Looking for drives…';
     try {
       const d = (await api('/api/rip/drives')).drives;
@@ -390,7 +418,7 @@ async function viewRip() {
   }
   const readDisc = guard(async () => {
     titlesBox.replaceChildren(h('p', { class: 'muted small' }, 'Reading the disc, this can take a minute…'));
-    let info; try { info = await api('/api/rip/titles', { method: 'POST', body: { drive: Number(driveSel.value) } }); } catch (e) { titlesBox.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
+    let info; try { info = await api('/api/rip/titles', { method: 'POST', body: { drive: driveNo() } }); } catch (e) { titlesBox.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
     R.title = info.main;
     titlesBox.replaceChildren(h('p', { class: 'small muted' }, 'Disc: ' + (info.disc_name || 'unnamed') + '. The longest title is picked for you; change it if the film is split up.'),
       h('table', {}, h('tbody', {}, info.titles.map(t => { const r = h('input', { type: 'radio', name: 'rt', 'aria-label': 'Title ' + t.id, onchange: () => { R.title = t.id; } }); r.checked = t.id === info.main;
@@ -410,26 +438,26 @@ async function viewRip() {
       j.subs ? h('p', { class: 'small ' + (j.subs === 'done' ? 'ok' : 'muted') }, 'Subtitles: ' + j.subs_note) : null,
       active ? h('div', { class: 'row' }, h('button', { class: 'danger', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST' }); tick(); }) }, 'Cancel')) : null] : [h('p', { class: 'muted' }, 'Nothing has run yet. Pick a movie, insert its disc and press the button.')]));
     waitBox.replaceChildren(...(s.waiting.length ? [h('div', { class: 'card' }, h('h2', {}, 'Waiting for conversion'),
-      h('p', { class: 'muted small' }, 'These movies are ripped and safe on disk. Convert uses the quality chosen above' + (R.mode === 'keep' ? ' (pick a preset or command first).' : '.')),
+      h('p', { class: 'muted small' }, 'These movies are ripped and safe on disk. Convert uses the quality chosen above' + (R.mode === 'keep' ? ' (with Keep the MKV, it is filed as it is).' : '.')),
       h('table', {}, h('tbody', {}, s.waiting.map(w => h('tr', {}, h('td', {}, w.title + (w.year ? ' (' + w.year + ')' : '')),
         h('td', {}, h('span', { class: 'chip review' }, w.file_exists ? 'ripped' : 'file missing')),
-        h('td', { class: 'acts' }, w.file_exists ? h('button', { class: 'sm primary', disabled: !!active || !hasHb || R.mode === 'keep', onclick: guard(async () => {
-          await api('/api/rip/convert', { method: 'POST', body: Object.assign({ disc_id: w.id, keep_original: keepOrig.checked }, encodeOpts()) }); R.wasActive = true; tick();
+        h('td', { class: 'acts' }, w.file_exists ? h('button', { class: 'sm primary', disabled: !!active || (!hasHb && R.mode !== 'keep'), onclick: guard(async () => {
+          await api('/api/rip/convert', { method: 'POST', body: Object.assign({ disc_id: w.id, keep_original: keepOrig.checked }, R.mode === 'keep' ? { remux: true } : encodeOpts()) }); R.wasActive = true; tick();
         }) }, 'Convert now') : h('span', { class: 'small muted' }, 'Rip the disc again')))))))] : []));
     histBox.replaceChildren(s.history.length > 1 ? h('table', {}, h('tbody', {}, s.history.map(x => h('tr', {}, h('td', {}, x.disc_title), h('td', {}, ripChip(x.status)), h('td', { class: 'small muted' }, x.finished_at ? new Date(x.finished_at * 1000).toLocaleString() : ''), h('td', { class: 'small muted' }, x.error ? x.error.slice(0, 80) : (x.remux ? 'kept as MKV' : x.custom_args ? 'custom command' : x.preset)))))) : null);
   }
   async function tick() {
     clearTimeout(S.ripTimer);
-    let s; try { s = await api('/api/rip'); } catch (e) { return; }
+    let s; try { s = await api('/api/rip'); } catch (e) { if (!$('#app').hidden) S.ripTimer = setTimeout(tick, 5000); return; }
     if (S.view !== 'rip') return;
     const active = !!(s.job && RIP_ACTIVE.includes(s.job.status));
-    if (R.wasActive && !active && s.job) { if (s.job.status === 'done') beep('ok'); else if (s.job.status === 'failed') beep('fail'); poll(); }
+    if (R.wasActive && !active && s.job) { if (s.job.status === 'done') beep('ok'); else if (s.job.status === 'failed') beep('fail'); poll(); clearTitle(); }
     R.wasActive = active; renderJob(s);
     if (active) S.ripTimer = setTimeout(tick, 1000);
   }
   startBtn.onclick = guard(async () => {
     if (!discSel.value) throw new Error('Add a movie to your library first');
-    await api('/api/rip/start', { method: 'POST', body: Object.assign({ disc_id: Number(discSel.value), drive: Number(driveSel.value), title: R.title, remux: R.mode === 'keep', keep_original: R.mode !== 'keep' && keepOrig.checked }, R.mode === 'keep' ? {} : encodeOpts()) });
+    await api('/api/rip/start', { method: 'POST', body: Object.assign({ disc_id: Number(discSel.value), drive: driveNo(), title: R.title, remux: R.mode === 'keep', keep_original: R.mode !== 'keep' && keepOrig.checked }, R.mode === 'keep' ? {} : encodeOpts()) });
     R.wasActive = true; tick();
   });
   setMode(R.mode);
@@ -626,7 +654,7 @@ function viewLibrary() {
   const noticeHost = h('div'), jfBox = h('div', { class: 'jfimport' });
   const jfImport = h('button', { 'data-adv': '1', title: 'Reads the movies Jellyfin already has and adds a movie.nfo and poster.jpg to each movie folder that lacks them', onclick: guard(async () => {
     if (!await ask('Read every movie from Jellyfin, add it to your Library, and write movie.nfo and poster.jpg into its folder? Existing .nfo files, posters and videos are never changed.', 'Import')) return;
-    await api('/api/jellyfin/import', { method: 'POST' }); watchImport();
+    await api('/api/jellyfin/import', { method: 'POST' }); S.jfWatched = true; watchImport();
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
   const tidyBox = h('div', { class: 'jfimport' });
@@ -661,13 +689,13 @@ function viewLibrary() {
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
-    let j; try { j = (await api('/api/jellyfin/import')).job; } catch (e) { return; }
+    let j; try { j = (await api('/api/jellyfin/import')).job; } catch (e) { if (!$('#app').hidden) S.jfTimer = setTimeout(watchImport, 5000); return; }
     if (S.view !== 'library' || !j) return;
     const active = ['starting', 'listing', 'working'].includes(j.status);
     jfBox.replaceChildren(...(active ? [h('div', { class: 'small muted' }, 'Jellyfin import: ' + j.done + ' of ' + j.total + (j.message ? ' · ' + j.message : '')), h('progress', { class: 'rip', max: Math.max(1, j.total), value: j.done, 'aria-label': 'Import progress' })] : []));
-    if (active) { S.jfTimer = setTimeout(watchImport, 1000); return; }
-    if (S.jfSeen === j.started_at) return;
-    S.jfSeen = j.started_at; load(); poll();
+    if (active) { S.jfWatched = true; S.jfTimer = setTimeout(watchImport, 1000); return; }
+    if (!S.jfWatched || S.jfSeen === j.started_at) return;
+    S.jfSeen = j.started_at; S.jfWatched = false; load(); poll();
     if (j.status === 'failed') { toast(j.error, 'bad'); return; }
     const list = j.problems.length ? h('ul', { class: 'small' }, j.problems.slice(0, 30).map(p => h('li', {}, h('b', {}, p.title + ': '), p.reason))) : null;
     const dlg = $('#dlg');
@@ -679,7 +707,7 @@ function viewLibrary() {
   watchImport();
   async function watchPrices() {
     clearTimeout(S.priceTimer);
-    let j; try { j = (await api('/api/prices')).job; } catch (e) { return; }
+    let j; try { j = (await api('/api/prices')).job; } catch (e) { if (!$('#app').hidden) S.priceTimer = setTimeout(watchPrices, 5000); return; }
     if (S.view !== 'library' || !j) return;
     const active = j.status === 'running';
     priceBox.replaceChildren(...(active ? [h('div', { class: 'row small muted' }, 'Updating prices: ' + j.index + ' of ' + j.total + (j.current ? ' · ' + j.current : ''),
@@ -699,7 +727,7 @@ function viewLibrary() {
   watchPrices();
   async function watchAudio() {
     clearTimeout(S.audioTimer);
-    let j; try { j = (await api('/api/audio')).job; } catch (e) { return; }
+    let j; try { j = (await api('/api/audio')).job; } catch (e) { if (!$('#app').hidden) S.audioTimer = setTimeout(watchAudio, 5000); return; }
     if (S.view !== 'library' || !j) return;
     const active = j.status === 'running';
     audioBox.replaceChildren(...(active ? [h('div', { class: 'row small muted' }, 'Normalizing audio: ' + j.index + ' of ' + j.total + (j.current ? ' · ' + j.current : ''),
@@ -718,7 +746,7 @@ function viewLibrary() {
   watchAudio();
   async function watchTidy() {
     clearTimeout(S.tidyTimer);
-    let st; try { st = await api('/api/tidy'); } catch (e) { return; }
+    let st; try { st = await api('/api/tidy'); } catch (e) { if (!$('#app').hidden) S.tidyTimer = setTimeout(watchTidy, 5000); return; }
     if (S.view !== 'library') return;
     const j = st.job, active = j && ['scanning', 'matching', 'applying'].includes(j.status);
     const undo = st.undo && !active ? h('div', { class: 'row small muted' }, 'Last folder cleanup: ' + st.undo.moved + ' files moved, ' + st.undo.when + '.',
@@ -848,11 +876,12 @@ function editDisc(x, done) {
 /* ---------- SETTINGS ---------- */
 /* ---------- movie page ---------- */
 async function viewMovie(id) {
-  const view = $('#view');
+  const view = $('#view'), nav = S.nav;
   let d;
-  try { d = await api('/api/discs/' + encodeURIComponent(id || '0')); } catch (e) { view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')), h('div', { class: 'card' }, h('p', {}, 'That movie is not in your library.'))); return; }
-  if (S.view !== 'movie') return;
+  try { d = await api('/api/discs/' + encodeURIComponent(id || '0')); } catch (e) { if (nav === S.nav) view.replaceChildren(h('p', {}, h('a', { href: '#library' }, '← Library')), h('div', { class: 'card' }, h('p', {}, 'That movie is not in your library.'))); return; }
+  if (nav !== S.nav) return;
   const draw = x => {
+    if (nav !== S.nav) return;      // a slow answer for a page that has been left
     d = x;
     const q = h('input', { class: 'grow', value: d.price_query || d.price_query_default, 'aria-label': 'Search words for prices', maxlength: 200 });
     const out = h('p', { class: 'msg', role: 'status' });
@@ -935,9 +964,28 @@ async function viewSetup() {
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: finish }, r.ready ? 'Start scanning' : 'Close for now'), h('button', { onclick: () => viewSetup() }, 'Check again')));
 }
 
+// A field the person has typed in or changed (events do not fire for values set by code).
+['input', 'change', 'click'].forEach(type => document.addEventListener(type, e => {
+  const card = e.target.closest && e.target.closest('#view .card');
+  if (!card) return;
+  S.touchedCard = card;
+  if (type !== 'click' && e.target.matches('input,select,textarea')) card.dataset.dirty = '1';
+}, true));
+// Redraw Settings after `saved` was stored, putting back every other card that has unsaved edits.
+async function redrawSettings(saved) {
+  const title = c => (c.querySelector('h2') || {}).textContent;
+  const drafts = [...document.querySelectorAll('#view .card[data-dirty]')].filter(c => c !== saved);
+  const nav = S.nav;
+  await viewSettings();
+  if (nav !== S.nav) return;
+  const fresh = [...document.querySelectorAll('#view .card')];
+  drafts.forEach(old => { const now = fresh.find(c => title(c) === title(old)); if (now) now.replaceWith(old); });
+}
 async function viewSettings() {
-  S.config = await api('/api/config'); const c = S.config;
-  const save = guard(async (changes, okMsg = 'Saved') => { S.config = await api('/api/config', { method: 'PUT', body: changes }); toast(okMsg, 'ok'); viewSettingsRerender(); });
+  const nav = S.nav, config = await api('/api/config');
+  if (nav !== S.nav) return;
+  S.config = config; const c = S.config;
+  const save = guard(async (changes, okMsg = 'Saved', card = S.touchedCard) => { S.config = await api('/api/config', { method: 'PUT', body: changes }); toast(okMsg, 'ok'); await redrawSettings(card); });
   const secret = (key, labelText, help) => {
     const i = h('input', { type: 'password', class: 'grow', autocomplete: 'off', placeholder: c[key + '_set'] ? c[key + '_hint'] + ' (saved, leave blank to keep)' : 'Not set', disabled: c[key + '_env'] });
     return { el: h('div', {}, h('label', {}, labelText), h('div', { class: 'row' }, i, c[key + '_set'] && !c[key + '_env'] ? h('button', { class: 'sm danger', onclick: () => save({ clear: [key] }, 'Removed') }, 'Remove') : null),
@@ -958,7 +1006,6 @@ async function viewSettings() {
   const movies = text('movies_dir', 'Movies folder', '/media/Movies'), tv = text('tv_dir', 'TV folder', '/media/TV');
   const auto = h('input', { type: 'checkbox' }); auto.checked = !!c.auto_save;
   const view = $('#view');
-  function viewSettingsRerender() { viewSettings(); }
   const bk = h('div');
   const loadBk = guard(async () => {
     const d = await api('/api/backups');
@@ -988,8 +1035,9 @@ async function viewSettings() {
     h('label', {}, 'Default drive number (0 is the first drive)'), ripDrive, h('label', {}, 'Staging folder'), ripStage, h('label', {}, 'Folder for kept original MKVs'), ripKeep,
     h('label', { class: 'row' }, ripRemux, ' Direct MKV remux by default (skip HandBrake)'), h('label', {}, 'Default HandBrake preset'), ripPreset,
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
+      const card = S.touchedCard;
       await api('/api/config', { method: 'PUT', body: { makemkvcon_path: mkPath.value, handbrake_path: hbPath.value, rip_drive: Number(ripDrive.value) || 0, rip_staging_dir: ripStage.value, rip_originals_dir: ripKeep.value, rip_remux_only: ripRemux.checked, rip_preset: ripPreset.value } });
-      S.rip = (await api('/api/state')).rip; updateNav(); toast('Saved', 'ok'); viewSettings();
+      S.rip = (await api('/api/state')).rip; updateNav(); toast('Saved', 'ok'); await redrawSettings(card);
     }) }, 'Save')));
   const subIn = (key, label) => h('input', { value: c[key] || '', placeholder: 'Leave blank to find ' + label + ' automatically', 'data-key': key });
   const subPaths = [['mkvmerge_path', 'mkvmerge'], ['mkvextract_path', 'mkvextract'], ['vobsub2srt_path', 'vobsub2srt'], ['ccextractor_path', 'ccextractor']].map(([k, n]) => [k, n, subIn(k, n)]);
@@ -999,8 +1047,8 @@ async function viewSettings() {
     ...subPaths.flatMap(([k, n, i]) => [h('label', {}, n + ' path'), i]),
     h('label', { class: 'row' }, subAuto, ' Extract English subtitles automatically after each conversion'),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
-      const body = { subs_auto: subAuto.checked }; subPaths.forEach(([k, , i]) => { body[k] = i.value; });
-      await api('/api/config', { method: 'PUT', body }); S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); viewSettings();
+      const card = S.touchedCard, body = { subs_auto: subAuto.checked }; subPaths.forEach(([k, , i]) => { body[k] = i.value; });
+      await api('/api/config', { method: 'PUT', body }); S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); await redrawSettings(card);
     }) }, 'Save')));
   const csKey = secret('compsniper_key', 'CompSniper API key', 'Looks up what copies actually sold for on eBay. Get your own key at compsniper.com; it has a monthly quota on its paid plans.');
   const ebId = secret('ebay_app_id', 'eBay App ID (Client ID)', 'Free from developer.ebay.com. Used when CompSniper is not set or cannot answer. It finds current asking prices by UPC.');
@@ -1014,8 +1062,8 @@ async function viewSettings() {
     (() => { const m1 = h('p', { class: 'msg', role: 'status' });
       const t = target => h('button', { onclick: guard(async () => { m1.textContent = 'Testing…'; m1.className = 'msg'; const r = await api('/api/config/test', { method: 'POST', body: { target } }); m1.textContent = r.message; m1.className = 'msg ' + (r.ok ? 'ok' : 'bad'); }) }, 'Test ' + (target === 'ebay' ? 'eBay' : 'CompSniper'));
       return h('div', {}, h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
-        const ch = { price_auto: priceAuto.checked }; [csKey, ebId, ebCert].forEach(i => { if (!i.input.disabled) ch[i.key] = i.input.value; });
-        await api('/api/config', { method: 'PUT', body: ch }); S.prices = (await api('/api/state')).prices; toast('Saved', 'ok'); viewSettings();
+        const card = S.touchedCard, ch = { price_auto: priceAuto.checked }; [csKey, ebId, ebCert].forEach(i => { if (!i.input.disabled) ch[i.key] = i.input.value; });
+        await api('/api/config', { method: 'PUT', body: ch }); S.prices = (await api('/api/state')).prices; toast('Saved', 'ok'); await redrawSettings(card);
       }) }, 'Save'), t('compsniper'), t('ebay')), m1); })());
   const tidyPrev = h('input', { type: 'checkbox' }); tidyPrev.checked = c.tidy_preview !== false;
   tidyPrev.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { tidy_preview: tidyPrev.checked } }); toast(tidyPrev.checked ? 'Cleanup will show a preview first' : 'Cleanup will run as soon as you confirm', 'ok'); });
@@ -1030,12 +1078,13 @@ async function viewSettings() {
     h('label', { class: 'row' }, normOn, ' Show the Normalize audio buttons'),
     h('label', {}, 'ffmpeg path'), ffPath,
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
+      const card = S.touchedCard;
       await api('/api/config', { method: 'PUT', body: { audio_norm_enabled: normOn.checked, ffmpeg_path: ffPath.value } });
-      S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); viewSettings();
+      S.rip = (await api('/api/state')).rip; toast('Saved', 'ok'); await redrawSettings(card);
     }) }, 'Save')));
   const modeSel = h('select', { 'aria-label': 'Interface' }, h('option', { value: 'simple' }, 'Simple: scan, library, process discs'), h('option', { value: 'advanced' }, 'Advanced: everything, including ripping options, dashboard, prices, subtitles and audio'));
   modeSel.value = c.ui_mode === 'advanced' ? 'advanced' : 'simple';
-  modeSel.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { ui_mode: modeSel.value } }); updateNav(); toast('Interface set to ' + modeSel.value, 'ok'); viewSettings(); });
+  modeSel.onchange = guard(async () => { const card = S.touchedCard; S.config = await api('/api/config', { method: 'PUT', body: { ui_mode: modeSel.value } }); updateNav(); toast('Interface set to ' + modeSel.value, 'ok'); await redrawSettings(card); });
   const ifaceCard = h('div', { class: 'card' }, h('h2', {}, 'Interface and setup'),
     h('label', {}, 'How much to show'), modeSel,
     h('p', { class: 'muted small' }, 'Simple hides the extra tabs, buttons and settings you may never use. Nothing is lost: switch to Advanced any time.'),
@@ -1066,7 +1115,7 @@ async function viewSettings() {
       h('div', { class: 'row' }, setupCode, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { new: pwNew.value, setup_token: setupCode ? setupCode.value : undefined } }); toast('Password set. You are signed in as admin.', 'ok'); boot(); }) }, 'Set password'))),
     adv() || c.oidc_issuer ? extra.sso : null, adv() ? extra.security : null,
     h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.'))].filter(Boolean));
-  auto.addEventListener('change', () => save({ auto_save: auto.checked }));
+  auto.addEventListener('change', () => save({ auto_save: auto.checked }, 'Saved', null));
   loadBk();
 }
 
@@ -1110,7 +1159,7 @@ function autoripCard() {
   const draw = async () => {
     clearTimeout(timer);
     let a; try { a = await api('/api/autorip'); } catch (e) { return; }
-    if (!host.isConnected && host.parentNode) return;
+    if (!host.isConnected) return;       // the page was left: stop polling
     const on = h('input', { type: 'checkbox', disabled: !isAdmin() }); on.checked = a.enabled;
     on.onchange = guard(async () => { await api('/api/config', { method: 'PUT', body: { autorip: on.checked } }); draw(); });
     put(host, h('h2', {}, 'Hands-free ripping'),

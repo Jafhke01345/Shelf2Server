@@ -82,8 +82,8 @@ class AutoRip:
 
     def on_saved(self, disc):
         """A scan just saved a disc: if a disc is already sitting in a drive, rip it for this movie."""
-        if not self.app.config.get("autorip") or disc.get("kind") != "movie":
-            return
+        if not self.app.config.get("autorip") or disc.get("kind") != "movie" or self._busy():
+            return      # a waiting disc is picked up by the next poll once the current job ends
         with self.lock:
             w = self.waiting
         if w and time.time() - w["at"] < self.app.config.get("autorip_window_minutes") * 60:
@@ -120,7 +120,7 @@ class AutoRip:
     def _kick(self):
         with self.lock:
             w = self.waiting
-        if w and self.app.config.get("autorip"):
+        if w and self.app.config.get("autorip") and not self._busy():
             with self.lock:
                 nxt = self._next_id()
             if nxt:
@@ -133,7 +133,10 @@ class AutoRip:
     def poll_once(self):
         """One look at the drives. Returns what happened (for tests and the log)."""
         cfg = self.app.config
-        if not cfg.get("autorip") or self._busy():
+        if not cfg.get("autorip"):
+            return "idle"
+        if self._busy():
+            self._prev_os = {}      # a disc may be swapped while we are not looking
             return "idle"
         os_states = self.states()
         if os_states:
@@ -149,8 +152,11 @@ class AutoRip:
         try:
             drives = self.app.rip.drives()
         except RipError as exc:
+            self._prev_os = {}      # try again next time
             return "error: %s" % exc
         present = {d["index"]: d for d in drives if d["present"]}
+        if not present:
+            self._prev_os = {}      # MakeMKV has not caught up with the drive yet
         with self.lock:
             for idx in list(self.handled):
                 if idx not in present:

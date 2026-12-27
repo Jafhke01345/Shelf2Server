@@ -59,7 +59,10 @@ class Oidc:
         cached_issuer, doc, at = self._discovery
         if doc and cached_issuer == issuer and time.time() - at < 3600:
             return doc
-        status, _, body = self.app.fetch(issuer + "/.well-known/openid-configuration", {"Accept": "application/json"})
+        try:
+            status, _, body = self.app.fetch(issuer + "/.well-known/openid-configuration", {"Accept": "application/json"})
+        except SourceError as exc:
+            raise OidcError(str(exc))
         if status != 200:
             raise OidcError("The SSO provider did not answer (HTTP %d) at %s" % (status, issuer))
         try:
@@ -86,8 +89,8 @@ class Oidc:
         with self._lock:
             cutoff = time.time() - PENDING_TTL
             self._pending = {k: v for k, v in self._pending.items() if v["at"] > cutoff}
-            if len(self._pending) > 1000:
-                raise OidcError("Too many sign-ins in progress. Try again in a few minutes.")
+            while len(self._pending) >= 1000:      # drop the oldest rather than locking everyone out
+                del self._pending[next(iter(self._pending))]
             self._pending[state] = {"nonce": nonce, "verifier": verifier, "redirect": redirect, "at": time.time()}
         q = {"response_type": "code", "client_id": self.app.config.get("oidc_client_id"), "redirect_uri": redirect,
              "scope": self.app.config.get("oidc_scopes") or "openid profile email", "state": state, "nonce": nonce,

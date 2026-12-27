@@ -134,7 +134,7 @@ class HardwareMonitor:
     """Collect a fresh, bounded-time snapshot of host hardware."""
 
     def __init__(self, storage_paths=None):
-        self.storage_paths = list(storage_paths or [])
+        self.storage_paths = storage_paths if callable(storage_paths) else list(storage_paths or [])
         self._cpu_previous = None
         self._lock = threading.Lock()
 
@@ -186,5 +186,5 @@ class HardwareMonitor:
             "memory": memory,
             "gpus": gpus,
             "temperatures": _linux_temperatures() if system["system"] == "Linux" else [],
-            "storage": [_filesystem(path) for path in self.storage_paths],
+            "storage": [_filesystem(path) for path in (self.storage_paths() if callable(self.storage_paths) else self.storage_paths)],
         }

@@ -82,7 +82,7 @@ TOOL_KEYS = {"makemkvcon_path": ("makemkvcon",), "handbrake_path": ("handbrakecl
              "mkvextract_path": ("mkvextract",), "vobsub2srt_path": ("vobsub2srt",), "ccextractor_path": ("ccextractor",),
              "ffmpeg_path": ("ffmpeg",)}
 DIR_KEYS = {"movies_dir", "tv_dir", "rip_staging_dir", "rip_originals_dir"}
-SENSITIVE = set(TOOL_KEYS) | DIR_KEYS | {"oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url",
+SENSITIVE = set(TOOL_KEYS) | DIR_KEYS | {"jellyfin_url", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url",
                                          "oidc_role_map", "oidc_default_role", "oidc_groups_claim",
                                          "backup_s3_endpoint", "backup_s3_bucket", "backup_s3_access_key", "backup_s3_secret_key"}
 SYSTEM_DIRS = ["/etc", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev", "/lib", "/lib32", "/lib64", "/usr/bin", "/usr/sbin",

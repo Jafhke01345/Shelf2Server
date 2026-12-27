@@ -34,7 +34,7 @@ def sigv4_headers(method, url, region, access_key, secret_key, body=b"", extra=N
     names = sorted(headers)
     canonical_query = "&".join("%s=%s" % (urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(v, safe="-_.~"))
                                for k, v in sorted(urllib.parse.parse_qsl(u.query, keep_blank_values=True)))
-    canonical = "\n".join([method, urllib.parse.quote(u.path or "/", safe="/-_.~"), canonical_query,
+    canonical = "\n".join([method, urllib.parse.quote(u.path or "/", safe="/-_.~%" if service == "s3" else "/-_.~"), canonical_query,
                            "".join("%s:%s\n" % (n, headers[n]) for n in names), ";".join(names), payload_hash])
     scope = "%s/%s/%s/aws4_request" % (day, region, service)
     to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
@@ -65,7 +65,8 @@ class Offsite:
         endpoint = c.get("backup_s3_endpoint").rstrip("/")
         if not endpoint.startswith("https://") and not endpoint.startswith("http://localhost") and not endpoint.startswith("http://127.0.0.1"):
             raise OffsiteError("Use an https:// address for the backup store")
-        key = (c.get("backup_s3_prefix") or "").lstrip("/") + name
+        prefix = (c.get("backup_s3_prefix") or "").strip("/")
+        key = (prefix + "/" if prefix else "") + name
         return "%s/%s/%s" % (endpoint, urllib.parse.quote(c.get("backup_s3_bucket"), safe=""), urllib.parse.quote(key, safe="/-_.~"))
 
     def upload(self, path):

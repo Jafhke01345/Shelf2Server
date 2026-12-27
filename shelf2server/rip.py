@@ -262,7 +262,9 @@ def parse_custom_args(text):
     if not args or len(args) > 80:
         raise RipError("Type your HandBrake options first, or pick a preset")
     for a in args:
-        if a in ("--input", "--output") or a.startswith(("--input=", "--output=")) or re.match(r"^-[io]", a):
+        name = a[2:].split("=", 1)[0] if a.startswith("--") else ""
+        # HandBrake accepts shortened long options (--outp) and bundled short ones (-Oo/path).
+        if (len(name) >= 2 and ("input".startswith(name) or "output".startswith(name))) or re.match(r"^-[OI2TUvm58gMP]*[io]", a):
             raise RipError("Leave out -i and -o: the app adds the input and output files itself")
         if "\x00" in a:
             raise RipError("That command contains an invalid character")
@@ -323,8 +325,11 @@ class RipService:
         self._cancel = False
         self._counter = 0
         self._stage_dir = None
-        # Leftovers from a crash or restart, in our own default staging folder only (never pending/originals).
-        default = Path(app.data_dir) / "rips"
+
+    def clean_leftovers(self):
+        """Leftovers from a crash or restart, in our own default staging folder only (never pending/originals).
+        Only the server calls this: a command-line tool must not delete the folder of a running rip."""
+        default = Path(self.app.data_dir) / "rips"
         if default.is_dir():
             for d in default.glob("job-*"):
                 shutil.rmtree(d, ignore_errors=True)
@@ -488,25 +493,25 @@ class RipService:
             raise RipError("Movie not found")
         if disc["converted_at"]:
             raise RipError("%s is already in your library folder." % disc["title"])
-        if disc["ripped_at"] and disc["pending_mkv"] and os.path.isfile(disc["pending_mkv"]) and not self.app.config.get("rip_remux_only"):
-            return self.convert(disc["id"])
+        if disc["ripped_at"] and disc["pending_mkv"] and os.path.isfile(disc["pending_mkv"]):
+            return self.convert(disc["id"], remux=bool(self.app.config.get("rip_remux_only")))
         self._need_makemkv()
         present = [d for d in self.drives() if d["present"]]
         if not present:
             raise RipError("Put the disc in the drive first. MakeMKV does not see a disc right now.")
         return self.start(disc["id"], drive=present[0]["index"])
 
-    def convert(self, disc_id, preset=None, keep_original=False, custom_args=None):
+    def convert(self, disc_id, preset=None, keep_original=False, custom_args=None, remux=False):
         """Run HandBrake on a ripped MKV that is waiting in the pending folder."""
         disc = self.app.db.get_disc(int(disc_id))
         if not disc or not disc["ripped_at"] or disc["converted_at"]:
             raise RipError("That movie is not waiting for conversion")
         if not disc["pending_mkv"] or not os.path.isfile(disc["pending_mkv"]):
             raise RipError("The ripped file is no longer on disk (%s). Rip the disc again." % (disc["pending_mkv"] or "unknown location"))
-        custom = custom_args or None
-        preset, root, base = self._common_checks(disc, False, preset, custom)
-        job = self._new_job("convert", disc, preset="" if custom else preset, custom_args=custom or "",
-                            keep_original=bool(keep_original))
+        custom = None if remux else (custom_args or None)
+        preset, root, base = self._common_checks(disc, remux, preset, custom)
+        job = self._new_job("convert", disc, remux=remux, preset="" if (custom or remux) else preset, custom_args=custom or "",
+                            keep_original=bool(keep_original) and not remux)
         self._remember_custom(custom)
         threading.Thread(target=self._run, args=(job, disc, None, base), daemon=True, name="convert").start()
         return dict(job)
@@ -516,7 +521,8 @@ class RipService:
             if not self.job or self.job["status"] not in ACTIVE:
                 return False
             self._cancel = self.job["id"]
-            self.app.subs.cancel()
+            if self.job["status"] == "subtitles":
+                self.app.subs.cancel(self.job["disc_id"])       # only this movie, never an unrelated batch
             if self._proc:
                 try:
                     self._proc.terminate()
@@ -563,8 +569,6 @@ class RipService:
             self._set(job, status="failed", stage="Failed", error=msg, message=msg)
         finally:
             self._cleanup()
-            if job["mode"] == "rip" and job.get("ripped") and self.app.config.get("rip_auto_eject"):
-                eject(job.get("device") or self.drive_device(job["drive"]))
             self._set(job, finished_at=time.time())
             with self.lock:
                 self.history.append(dict(job))
@@ -656,6 +660,8 @@ class RipService:
         shutil.move(str(ripped[0]), str(pend))
         self.app.db.mark_ripped(disc["id"], str(pend))
         self._set(job, ripped=True)
+        if self.app.config.get("rip_auto_eject"):   # the drive is free now; encoding can take hours
+            eject(self.drive_device(job["drive"]))
         return pend
 
     def _finish(self, job, disc, base, pend, weight):
@@ -711,9 +717,9 @@ class RipService:
                 self._set(job, original=str(target))
             else:
                 pend.unlink()
-        if self.app.config.get("subs_auto") and self.app.subs.available():
+        if self._cancel != job["id"] and self.app.config.get("subs_auto") and self.app.subs.available():
             self._set(job, status="subtitles", stage="Extracting English subtitles", message="Looking for an English subtitle track", percent=100.0)
-            state, note = self.app.subs.run_for_disc(disc["id"], str(final))
+            state, note = self.app.subs.run_for_disc(disc["id"], str(final), stop=lambda: self._cancel == job["id"])
             self._set(job, subs=state, subs_note=note)
 
     def _exec(self, job, cmd, on_line):

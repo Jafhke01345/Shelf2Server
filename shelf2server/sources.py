@@ -96,6 +96,8 @@ class UpcItemDb:
             data = parse_json(body)
             if status == 429:
                 raise RateLimited("The barcode database is rate limiting requests", _retry_after(hdrs))
+            if status in (401, 403):
+                raise SourceError("The barcode database rejected the request (HTTP %d). Check your UPCitemdb key." % status)
             items = data.get("items") or []
             if status == 200 and items:
                 it = items[0]

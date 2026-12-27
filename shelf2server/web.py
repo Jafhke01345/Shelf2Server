@@ -190,6 +190,8 @@ def me_sessions_revoke(h):
 def me_mfa_setup(h):
     h.json()
     h.need_account(local=True)
+    h.no_token()
+    h.require_recent_auth()
     secret = totp_secret()
     _mfa_pending[h.user["id"]] = (secret, time.time())
     h.send_json({"secret": secret, "uri": totp_uri(secret, h.user["username"])})
@@ -199,6 +201,8 @@ def me_mfa_setup(h):
 def me_mfa_enable(h):
     b = h.json()
     h.need_account(local=True)
+    h.no_token()
+    h.require_recent_auth()
     secret, at = _mfa_pending.get(h.user["id"], (None, 0))
     if not secret or time.time() - at > 900:
         raise HttpError(400, "Start the setup again")
@@ -214,6 +218,9 @@ def me_mfa_enable(h):
 def me_mfa_disable(h):
     b = h.json()
     h.need_account(local=True)
+    h.no_token()
+    if h.user.get("password_hash"):
+        h.verify_password_limited(str(b.get("password", "")))
     try:
         h.app.auth.mfa_disable(h.user["id"], str(b.get("password", "")))
     except AuthError as exc:
@@ -246,6 +253,7 @@ def token_create(h):
     h.need_account()
     if h.via_token:
         raise HttpError(403, "API tokens cannot create more tokens")
+    h.require_recent_auth()
     try:
         token, tid = h.app.auth.create_token(h.user["id"], str(b.get("name") or "token"), b.get("role") or None, b.get("days") or None)
     except AuthError as exc:
@@ -281,6 +289,7 @@ def user_create(h):
     b = h.json()
     if not h.app.auth.enabled:
         _first_account_allowed(h, b)
+        b = dict(b, role="admin")   # the first account must be able to manage the others
     h.require_recent_auth()
     try:
         u = h.app.auth.create_user(str(b.get("username", "")), str(b.get("password", "")), str(b.get("role") or "viewer"),
@@ -581,7 +590,7 @@ def rip_convert(h):
     if "disc_id" not in b:
         raise HttpError(400, "Choose a movie first")
     h.audit_target = "disc %s" % b["disc_id"]
-    h.send_json(_rip(h.app.rip.convert, _int(b["disc_id"], "disc"), b.get("preset"), bool(b.get("keep_original")), b.get("custom_args")))
+    h.send_json(_rip(h.app.rip.convert, _int(b["disc_id"], "disc"), b.get("preset"), bool(b.get("keep_original")), b.get("custom_args"), bool(b.get("remux"))))
 
 
 @route("GET", "/api/autorip")
@@ -733,13 +742,15 @@ def set_password(h):
         return h.send_json({"ok": True, "password_set": True}, cookie=h.session_cookie(token))
     if h.user is None:
         raise HttpError(401, "Sign in required")
-    h.need_account()
+    h.no_token()
+    h.need_account(local=True)
+    current = str(body.get("current", ""))
+    if h.user.get("password_hash"):
+        h.verify_password_limited(current, "Current password is wrong")
     if not new:
         # Removing the password: only for a lone admin on a server that only this computer can reach.
         if app.auth.count_users() != 1 or not role_at_least(h.user["role"], "admin") or app.network_bound:
             raise HttpError(409, "The password can only be removed when it is the only account and the server only listens on this computer")
-        if not app.auth.check_user_password(h.user["id"], str(body.get("current", ""))):
-            raise HttpError(403, "Current password is wrong")
         app.auth.db._run("DELETE FROM users WHERE id=?", (h.user["id"],))
         app.auth.audit(h.user, h.client_ip(), "password.removed", h.user["username"], 200)
         return h.send_json({"ok": True, "password_set": False}, cookie=h.session_cookie("", expire=True))
@@ -1105,7 +1116,8 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
         def client_ip(self):
             peer = self.client_address[0]
             if trusted and _in(trusted, peer):
-                hops = [x.strip() for x in (self.headers.get("X-Forwarded-For") or "").split(",") if x.strip()]
+                header = ",".join(self.headers.get_all("X-Forwarded-For") or [])
+                hops = [x.strip() for x in header.split(",") if x.strip()]
                 for ip in reversed(hops):
                     if not _in(trusted, ip):
                         return ip
@@ -1166,19 +1178,33 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
             if local and self.user.get("source") != "local":
                 raise HttpError(409, "Your sign-in is managed by your SSO provider")
 
+        def no_token(self):
+            """Changing how an account signs in needs the person, not one of their API tokens."""
+            if self.via_token:
+                raise HttpError(403, "API tokens cannot change passwords or two-step sign-in")
+
+        def verify_password_limited(self, password, message="Password is wrong", **extra):
+            """Check the signed-in person's password, with the same attempt limit as signing in."""
+            ok = app.auth.check_user_password_limited(self.user["id"], password, self.client_ip())
+            if ok is None:
+                raise HttpError(429, "Too many attempts. Wait a few minutes and try again.")
+            if not ok:
+                time.sleep(0.5)
+                raise HttpError(403, message, **extra)
+
         def require_recent_auth(self):
             """Changing which programs run, folders, accounts, or restoring a backup needs a fresh sign-in."""
             if not app.auth.enabled or not self.user or not self.user.get("id") or self.via_token:
                 return
             if self.session and time.time() - self.session["auth_at"] < REAUTH_WINDOW:
                 return
+            if self.user.get("source") != "local":
+                raise HttpError(403, "Sign out, sign in with SSO again, then repeat this change")
             pw = self.headers.get("X-Reauth-Password") or ""
-            if pw and app.auth.check_user_password(self.user["id"], pw):
+            if pw:
+                self.verify_password_limited(pw, reauth=True)
                 app.auth.mark_reauth(self.session_token)
                 return
-            if pw:
-                time.sleep(0.5)
-                raise HttpError(403, "Password is wrong", reauth=True)
             raise HttpError(403, "Confirm your password to make this change", reauth=True)
 
         def session_cookie(self, token, expire=False):
@@ -1198,6 +1224,23 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
                 raise HttpError(413, "That file is too large")
             self._body = self.rfile.read(n) if n else b""
             return self._body
+
+        def _close_if_unread(self):
+            """A body left on a kept-alive connection would be parsed as the next request (request smuggling)."""
+            if self._body is not None:
+                return
+            te = self.headers.get("Transfer-Encoding")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if te or n:
+                if not te and 0 < n <= 1024 * 1024:
+                    try:
+                        self._body = self.rfile.read(n)     # drain, so the client still receives the answer
+                    except OSError:
+                        pass
+                self.send_header("Connection", "close")
 
         def json(self):
             raw = self.body()
@@ -1222,6 +1265,7 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
                              "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
             if self.is_https():
                 self.send_header("Strict-Transport-Security", "max-age=31536000")
+            self._close_if_unread()
             items = extra.items() if isinstance(extra, dict) else (extra or [])
             for k, v in items:
                 self.send_header(k, v)
@@ -1272,7 +1316,13 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
         # -- dispatch ----------------------------------------------------------
         def _host_ok(self):
             raw = (self.headers.get("Host") or "").strip().lower()
-            host = raw if raw.endswith("]") or raw.count(":") > 1 else raw.rsplit(":", 1)[0]
+            if raw.startswith("["):
+                host = raw[:raw.find("]") + 1]
+            else:
+                host = raw if raw.count(":") > 1 else raw.rsplit(":", 1)[0]
+            # Container probes and Prometheus address the pod by IP. A DNS rebinding attack needs a domain name, so this is safe.
+            if self.path.split("?")[0] in ("/api/health", "/api/ready", "/metrics") and _is_ip(host):
+                return True
             if host in LOOPBACK_NAMES:
                 return True
             if allowed_hosts:
@@ -1291,6 +1341,11 @@ def make_handler(app, loopback=True, allowed_hosts=None, trusted=None):
             self._body = None
             started, route_name, audited, path = time.time(), "static", False, ""
             try:
+                if self.headers.get("Transfer-Encoding"):
+                    raise HttpError(400, "Chunked requests are not supported")
+                if len(set(self.headers.get_all("Content-Length") or [])) > 1:
+                    self.close_connection = True
+                    raise HttpError(400, "Bad Content-Length")
                 if not self._host_ok():
                     raise HttpError(403, "Unexpected Host header. Add this name to UPC_ALLOWED_HOSTS.")
                 parsed = urlparse(self.path)
@@ -1365,6 +1420,8 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, max_threads=64):
         self._slots = threading.BoundedSemaphore(max_threads)
+        if ":" in addr[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(addr, handler)
 
     def process_request(self, request, client_address):

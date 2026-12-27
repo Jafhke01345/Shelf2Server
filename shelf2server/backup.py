@@ -28,7 +28,7 @@ class BackupManager:
         self._running = False
         os.makedirs(self.dir, exist_ok=True)
 
-    def create(self, reason=""):
+    def create(self, reason="", protect=None):
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         suffix = "-" + re.sub(r"[^a-z0-9]+", "-", reason.lower()).strip("-") if reason else ""
         name, n = "library-%s%s.db" % (stamp, suffix), 1
@@ -44,7 +44,7 @@ class BackupManager:
                 os.unlink(tmp)
                 raise BackupError("The new backup failed its integrity check (%s)" % problem)
             os.replace(tmp, path)
-            self._rotate(keep_name=name)
+            self._rotate(keep_name=name, protect=protect)
         if self.after_create:
             try:
                 self.after_create(path)
@@ -81,11 +81,11 @@ class BackupManager:
             raise BackupError("Unknown backup")
         return path
 
-    def _rotate(self, keep_name=None):
+    def _rotate(self, keep_name=None, protect=None):
         keep = max(1, int(self.keep_getter()))
         for old in self.list()[keep:]:
-            if old["name"] == keep_name:
-                continue  # never delete the backup we just made
+            if old["name"] in (keep_name, protect):
+                continue  # never delete the backup we just made, or the one being restored
             try:
                 os.unlink(os.path.join(self.dir, old["name"]))
             except OSError:
@@ -93,7 +93,7 @@ class BackupManager:
 
     def restore(self, name):
         path = self.path_for(name)
-        self.create("pre-restore")  # always keep a way back
+        self.create("pre-restore", protect=name)  # always keep a way back
         try:
             self.db.restore_from(path)
         except Exception as exc:

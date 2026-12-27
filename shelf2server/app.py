@@ -41,7 +41,8 @@ class App:
         self.config = Config(os.path.join(self.data_dir, "config.json"))
         self.ctx = threading.local()          # the signed-in user of the request being handled (for job history)
         self.metrics = Metrics()
-        self.hardware = HardwareMonitor()
+        self.hardware = HardwareMonitor(lambda: list(dict.fromkeys(
+            p for p in (self.data_dir, self.config.get("movies_dir"), self.config.get("tv_dir")) if p and os.path.isdir(p))))
         self.notifier = Notifier(self)
         self.offsite = Offsite(self)
         self.oidc = Oidc(self)
@@ -80,6 +81,7 @@ class App:
             has = bool(self.db.stats().get("total"))
             self.config.update({"ui_mode": "advanced" if has else "simple", "setup_done": bool(self.config.get("setup_done")) or has})
         if start_workers:
+            self.rip.clean_leftovers()
             self.scanner.start()
             self.backups.start()
             self.autorip.start()
@@ -119,7 +121,7 @@ class App:
                 st = None
             job = (st or {}).get("job") if isinstance(st, dict) and "job" in (st or {}) else st
             out[kind] = bool(isinstance(job, dict) and job.get("status") in ("starting", "scanning", "ripping", "encoding", "moving",
-                                                                              "subtitles", "running", "working", "matching", "applying"))
+                                                                              "subtitles", "running", "working", "matching", "applying", "listing"))
         return out
 
     def live_state(self):
