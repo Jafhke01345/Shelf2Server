@@ -388,6 +388,15 @@ function pickFromLibrary(wantFolder, start, onPick) {
   open(start || '');
 }
 
+/* The desktop's own file window when this browser is on the server's computer; otherwise the in-page list. */
+async function pickPath(wantFolder, onPick) {
+  toast(wantFolder ? 'Choose a folder in the window that opens' : 'Choose a video in the window that opens');
+  const r = await api('/api/restoration/pick', { method: 'POST', body: { folder: wantFolder } });
+  if (r.available) { if (r.path) onPick(r.path); return; }
+  if (r.reason) toast(r.reason, 'bad');
+  pickFromLibrary(wantFolder, '', onPick);
+}
+
 /* The form that starts an upscale, shared by both upscaling pages. */
 function upscaleForm(st, title, onStarted) {
   let source = '', folder = '';
@@ -421,9 +430,9 @@ function upscaleForm(st, title, onStarted) {
   });
   return h('div', { class: 'card' }, h('h2', {}, title),
     h('label', {}, 'Movie to upscale'), list,
-    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => pickFromLibrary(false, '', choose) }, 'Browse…')), chosen,
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: guard(() => pickPath(false, choose)) }, 'Browse…')), chosen,
     h('label', {}, 'Save to folder'), saveTo,
-    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => pickFromLibrary(true, '', path => { folder = path; saveTo.textContent = path; }) }, 'Choose folder…')),
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: guard(() => pickPath(true, path => { folder = path; saveTo.textContent = path; })) }, 'Choose folder…')),
     h('label', {}, 'New file name'), name,
     h('label', {}, 'Restoration profile'), profile, h('label', {}, 'Interlacing'), deint,
     h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),

@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import filedialog
 from . import __version__
 from .auth import LOCAL_USER, REAUTH_WINDOW, ROLES, AuthError, role_at_least, totp_secret, totp_uri
 from .backup import BackupError
@@ -32,7 +33,7 @@ from .oidc import OidcError
 from .portability import export_csv, import_csv
 from .prices import FRESH_DAYS, default_query
 from .rip import RipError
-from .restoration import RestorationError
+from .restoration import RestorationError, VIDEO_TYPES
 from . import setup
 from .audio import AudioError
 from .tidy import TidyError
@@ -382,6 +383,33 @@ def restoration_status(h):
 @route("GET", "/api/restoration/devices", role="operator")
 def restoration_devices(h):
     h.send_json(h.app.restoration.devices(refresh=True))
+
+
+def _at_this_computer(h):
+    """True only for a browser on the server's own screen: a file window anywhere else would help nobody."""
+    host = (h.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+    return (h.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1") and host in ("localhost", "127.0.0.1", "::1")
+            and not h.headers.get("X-Forwarded-For"))
+
+
+@route("POST", "/api/restoration/pick")
+def restoration_pick(h):
+    body = h.json()
+    folder = bool(body.get("folder"))
+    if not _at_this_computer(h):
+        return h.send_json({"available": False, "reason": ""})
+    start = h.app.config.get("movies_dir") or ""
+    if not os.path.isdir(start):
+        start = os.path.expanduser("~")
+    try:
+        path = filedialog.choose(folder, start, VIDEO_TYPES)
+    except filedialog.DialogUnavailable as exc:
+        return h.send_json({"available": False, "reason": str(exc)})
+    if path:
+        path = os.path.realpath(path)
+        h.app.restoration.picked.add(path)
+        h.audit_target = path
+    h.send_json({"available": True, "path": path})
 
 
 @route("GET", "/api/restoration/library", role="operator")

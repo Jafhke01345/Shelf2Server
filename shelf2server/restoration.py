@@ -186,6 +186,7 @@ class RestorationService:
         self.lock = threading.RLock()
         self.job = None
         self.history = []
+        self.picked = set()          # chosen in the desktop's file window, so allowed outside the Movies folder
         self._thread = None
         self._proc = None
         self._cancel = threading.Event()
@@ -299,13 +300,15 @@ class RestorationService:
             raise RestorationError("That file path is not valid")
         if not source.is_file() or source.suffix.lower() not in VIDEO_TYPES:
             raise RestorationError("Choose an existing supported video file")
-        # Keep arbitrary paths out of this API: source must live under the configured movie library.
+        # Keep arbitrary paths out of this API: a file must be in the movie library, or have been picked by
+        # someone at this computer in its own file window.
         from .jellyfin import root_for
         try:
             root = root_for(self.app.config, "movie").resolve()
-            source.relative_to(root)
-        except (Exception, ValueError):
-            raise RestorationError("Restoration source must be inside the configured Movies library")
+        except Exception:
+            root = None
+        if str(source) not in self.picked and not (root and _inside(source, root)):
+            raise RestorationError("Choose a movie from your Movies folder, or use Browse")
         with self.lock:
             if (self._thread and self._thread.is_alive()) or (self.job and self.job.get("status") in ACTIVE):
                 raise RestorationError("A restoration job is already running or stopping")
@@ -318,10 +321,9 @@ class RestorationService:
                 raise RestorationError("The output folder does not exist")
             if dest == source or dest.exists():
                 raise RestorationError("Output already exists; choose a new output name")
-            try:
-                dest.relative_to(root)
-            except ValueError:
-                raise RestorationError("Output must remain inside the configured Movies library")
+            beside = str(source) in self.picked and dest.parent == source.parent
+            if not (beside or str(dest.parent) in self.picked or (root and _inside(dest, root))):
+                raise RestorationError("Save inside your Movies folder, or use Choose folder")
             self._cancel.clear()
             # Keep the scratch files of the latest failure only; older ones can fill the disk.
             for old in sorted(self.work_root.glob("job-*"), key=lambda p: p.stat().st_mtime)[:-1]:

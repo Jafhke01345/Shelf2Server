@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Upscaling: Browse and Choose folder open the desktop's own file window (KDE, GNOME, macOS, Windows).
 - Export looks for the movie you already have and writes its .nfo and poster beside it.
 
 ## 2.0.0
