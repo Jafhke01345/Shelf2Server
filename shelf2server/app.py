@@ -16,6 +16,7 @@ from .offsite import Offsite
 from .oidc import Oidc
 from .config import Config
 from .db import Database
+from .existing import find_movie, write_beside
 from .jellyfin import JellyfinClient, export_disc, root_for
 from .jfimport import JellyfinImport
 from .rip import RipService
@@ -229,9 +230,16 @@ class App:
             return fh.read()
 
     # -- Jellyfin actions ---------------------------------------------------------
-    def export_one(self, disc, overwrite=False):
+    def export_one(self, disc, overwrite=False, find_existing=False):
         root = root_for(self.config, disc["kind"])
-        res = export_disc(disc, root, self.poster_bytes, overwrite)
+        video = find_movie(root, disc) if find_existing and disc["kind"] == "movie" and root.is_dir() else None
+        if video:
+            res = write_beside(video, disc, root, self.poster_bytes, overwrite)
+            self.db.set_video_path(disc["id"], str(video))
+            if not disc.get("converted_at") and not disc.get("ripped_at"):
+                self.db.set_stage([disc["id"]], "done")     # the movie is here, so there is nothing left to rip
+        else:
+            res = export_disc(disc, root, self.poster_bytes, overwrite)
         self.db.mark_exported(disc["id"])
         self.after_import()
         return res

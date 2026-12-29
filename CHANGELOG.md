@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Export looks for the movie you already have and writes its .nfo and poster beside it.
+
 ## 2.0.0
 
 Hands-free shelf-to-Jellyfin, and the security and operations features needed to run it for a household or a team.

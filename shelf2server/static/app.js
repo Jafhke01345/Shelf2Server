@@ -979,7 +979,7 @@ function viewLibrary() {
         adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
         adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
         canNorm(x) && !x.norm_at ? h('button', { class: 'sm', onclick: guard(() => runAudio(x.id, load)) }, 'Audio') : null,
-        h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
+        h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast(r.found ? 'Found the movie. Details saved next to ' + r.found : 'No movie file found, so made the folder ' + r.path, 'ok'); load(); }) }, 'Export')));
   }
   function row(x) {
     const cb = h('input', { type: 'checkbox', 'aria-label': 'Select ' + x.title, onchange: e => { e.target.checked ? L.sel.add(x.id) : L.sel.delete(x.id); load(); } });
@@ -996,7 +996,7 @@ function viewLibrary() {
         canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null, ' ',
         adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
         adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null, ' ',
-        h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast('Wrote ' + r.path, 'ok'); load(); }) }, 'Export')));
+        h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast(r.found ? 'Found the movie. Details saved next to ' + r.found : 'No movie file found, so made the folder ' + r.path, 'ok'); load(); }) }, 'Export')));
   }
   load();
 }

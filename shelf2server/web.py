@@ -984,7 +984,7 @@ def delete_disc(h, id):
 def export_one(h, id):
     disc = _disc(h, id)
     try:
-        h.send_json(h.app.export_one(disc, bool(h.json().get("overwrite"))))
+        h.send_json(h.app.export_one(disc, bool(h.json().get("overwrite")), find_existing=True))
     except ExportError as exc:
         raise HttpError(400, str(exc))
 
@@ -1018,7 +1018,7 @@ def _export_many(h, discs, overwrite):
     done, failed = 0, []
     for d in discs:
         try:
-            h.app.export_one(d, overwrite)
+            h.app.export_one(d, overwrite, find_existing=True)
             done += 1
         except ExportError as exc:
             failed.append({"title": d["title"], "error": str(exc)})
