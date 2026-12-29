@@ -980,6 +980,11 @@ def bulk(h):
     h.audit_detail = "%s %d discs" % (body.get("action"), len(ids))
     if body.get("action") == "delete":
         h.send_json({"deleted": h.app.db.delete_discs(ids)})
+    elif body.get("action") == "stage":
+        try:
+            h.send_json({"moved": h.app.db.set_stage(ids, str(body.get("stage")))})
+        except ValueError as exc:
+            raise HttpError(400, str(exc))
     elif body.get("action") == "export":
         discs = [d for d in (h.app.db.get_disc(i) for i in ids) if d]
         h.send_json(_export_many(h, discs, bool(body.get("overwrite"))))

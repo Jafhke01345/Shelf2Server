@@ -32,6 +32,10 @@ log = logging.getLogger("shelf2server")
 POSTER_RE = re.compile(r"^[A-Za-z0-9_\-]+\.(?:jpg|png)$")
 
 
+def _plain(title):
+    return "".join(c for c in str(title).lower() if c.isalnum())
+
+
 class App:
     def __init__(self, data_dir, fetch=None, sleep=time.sleep, start_workers=True):
         self.data_dir = os.path.abspath(data_dir)
@@ -87,6 +91,7 @@ class App:
             self.scanner.start()
             self.backups.start()
             self.autorip.start()
+            threading.Thread(target=self._watch_jellyfin, name="jellyfin-watch", daemon=True).start()
 
     def current_username(self):
         u = getattr(self.ctx, "user", None)
@@ -256,11 +261,30 @@ class App:
 
     def sync_jellyfin(self):
         client = self.jellyfin()
-        present = {("movie", i) for i in client.tmdb_ids("movie")} | {("tv", i) for i in client.tmdb_ids("tv")}
-        self.db.set_jellyfin_flags(present)
+        movies = client.movies()
+        present = {("movie", m["tmdb_id"]) for m in movies if m["tmdb_id"]} | {("tv", i) for i in client.tmdb_ids("tv")}
+        # Jellyfin does not give every movie a TMDB id: match those on exact name and year instead.
+        unnamed = {(_plain(m["name"]), m["year"]) for m in movies if not m["tmdb_id"] and m["year"]}
+        if unnamed:
+            present |= {("movie", d["tmdb_id"]) for d in self.db.all_discs()
+                        if d["kind"] == "movie" and d["tmdb_id"] and (_plain(d["title"]), str(d["year"])) in unnamed}
+        moved = self.db.set_jellyfin_flags(present)
         return {"movies_in_jellyfin": sum(1 for k, _ in present if k == "movie"),
                 "shows_in_jellyfin": sum(1 for k, _ in present if k == "tv"),
-                "matched": self.db.stats()["in_jellyfin"]}
+                "matched": self.db.stats()["in_jellyfin"], "moved": moved}
+
+    def _watch_jellyfin(self):
+        """Keep the "In Jellyfin" marks current without anyone pressing Check Jellyfin."""
+        wait = 15
+        while not self.stopping.wait(wait):
+            wait = 600
+            if not (self.config.get("jellyfin_url") and self.config.get("jellyfin_api_key")):
+                continue
+            try:
+                self.sync_jellyfin()
+            except Exception as exc:
+                if not self.stopping.is_set():
+                    log.warning("Jellyfin check failed: %s", exc)
 
     def public_disc(self, d):
         d = dict(d)

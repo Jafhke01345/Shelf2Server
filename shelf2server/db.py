@@ -160,6 +160,8 @@ MIGRATIONS = [
 # (restoring an old backup must not delete accounts and leave the server open, or resurrect revoked tokens).
 AUTH_TABLES = ("users", "sessions", "api_tokens", "audit")
 
+SUBS_SKIPPED = "Not needed"                 # subs_note of a finished movie nobody wants subtitles extracted for
+STAGES = ("needs_rip", "needs_convert", "needs_subs", "done")
 DISC_FIELDS = [
     "upc", "kind", "title", "year", "tmdb_id", "runtime", "genres", "rating",
     "director", "cast_names", "plot", "poster_path", "notes", "library_type", "custom_category", "include_in_value",
@@ -352,7 +354,8 @@ class Database:
         self._run("UPDATE discs SET video_path=? WHERE id=?", (path or "", disc_id))
 
     def waiting_for_subs(self):
-        return self._all("SELECT id,title,year FROM discs WHERE converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie' ORDER BY converted_at")
+        return self._all("SELECT id,title,year FROM discs WHERE converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie' "
+                         "AND subs_note!=? ORDER BY converted_at", (SUBS_SKIPPED,))
 
     def clear_pending(self, disc_id):
         self._run("UPDATE discs SET ripped_at=NULL,pending_mkv='',updated_at=? WHERE id=?", (now(), disc_id))
@@ -365,13 +368,45 @@ class Database:
     def set_jellyfin_flags(self, present, kinds=("movie", "tv")):
         """present: set of (kind, tmdb_id) that Jellyfin already has."""
         with self._lock:
-            rows = self.conn.execute("SELECT id,kind,tmdb_id,in_jellyfin FROM discs").fetchall()
+            rows = self.conn.execute("SELECT id,kind,tmdb_id,in_jellyfin,origin,converted_at,pending_mkv FROM discs").fetchall()
+            moved = 0
             for r in rows:
                 if r["kind"] not in kinds:
                     continue        # this caller did not ask Jellyfin about that kind
                 flag = 1 if (r["kind"], r["tmdb_id"]) in present else 0
                 if flag != r["in_jellyfin"]:
                     self.conn.execute("UPDATE discs SET in_jellyfin=? WHERE id=?", (flag, r["id"]))
+                # A scanned movie that has just turned up in Jellyfin is finished, however it got there. Only on
+                # first sight, so that a stage picked by hand afterwards stays put.
+                if (flag and not r["in_jellyfin"] and r["kind"] == "movie" and r["origin"] != "jellyfin"
+                        and not r["converted_at"] and not r["pending_mkv"]):
+                    self.conn.execute("UPDATE discs SET ripped_at=COALESCE(ripped_at,?),converted_at=?,subs_note=?,updated_at=? WHERE id=?",
+                                      (now(), now(), SUBS_SKIPPED, now(), r["id"]))
+                    moved += 1
+        if moved:
+            self._changed()
+        return moved
+
+    def set_stage(self, ids, stage):
+        """Move discs through the pipeline by hand. pending_mkv is kept, so a move can be undone."""
+        if stage not in STAGES:
+            raise ValueError("Unknown stage")
+        ripped = stage != "needs_rip"
+        converted = stage in ("needs_subs", "done")
+        stamp, count = now(), 0
+        with self._lock:
+            for disc_id in ids:
+                cur = self.conn.execute(
+                    "UPDATE discs SET ripped_at=CASE WHEN ? THEN COALESCE(ripped_at,?) END,"
+                    "converted_at=CASE WHEN ? THEN COALESCE(converted_at,?) END,"
+                    "subs_at=CASE WHEN ? THEN subs_at END,"
+                    "subs_note=CASE WHEN ? AND subs_at IS NOT NULL THEN subs_note WHEN ? THEN ? ELSE '' END,"
+                    "updated_at=? WHERE id=? AND origin!='jellyfin'",
+                    (ripped, stamp, converted, stamp, stage == "done", stage == "done", stage == "done", SUBS_SKIPPED,
+                     stamp, int(disc_id)))
+                count += cur.rowcount
+        self._changed()
+        return count
 
     @staticmethod
     def _where(q, kind, flag):
@@ -403,7 +438,7 @@ class Database:
         elif flag == "ready":
             where.append("converted_at IS NOT NULL")
         elif flag == "needs_subs":
-            where.append("converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie'")
+            where.append("converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie' AND subs_note!='%s'" % SUBS_SKIPPED)
         elif flag == "has_subs":
             where.append("subs_at IS NOT NULL")
         elif flag == "personal":
@@ -461,7 +496,7 @@ class Database:
             "SUM(origin!='jellyfin' AND kind='movie' AND ripped_at IS NULL) AS not_ripped, "
             "SUM(ripped_at IS NOT NULL AND converted_at IS NULL) AS not_converted, "
             "SUM(converted_at IS NOT NULL) AS ready, "
-            "SUM(converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie') AS needs_subs, "
+            "SUM(converted_at IS NOT NULL AND subs_at IS NULL AND kind='movie' AND subs_note!='Not needed') AS needs_subs, "
             "SUM(converted_at IS NOT NULL AND in_jellyfin=1) AS ready_confirmed FROM discs")
         return {k: int(v or 0) for k, v in r.items()}
 

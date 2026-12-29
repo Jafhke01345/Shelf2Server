@@ -94,6 +94,24 @@ class JellyfinSync(AppCase):
         self.app.sync_jellyfin()
         self.assertFalse(self.app.db.find_disc_by_upc("883929003556")["in_jellyfin"])
 
+    def test_a_movie_found_in_jellyfin_becomes_ready_once(self):
+        self.app.config.update({"jellyfin_url": "http://jf.local:8096/", "jellyfin_api_key": "jfkey"})
+        self.scan("883929003556")
+        db = self.app.db
+        disc_id = db.find_disc_by_upc("883929003556")["id"]
+        self.assertEqual(self.app.sync_jellyfin()["moved"], 1)
+        stats = db.stats()
+        self.assertEqual((stats["not_ripped"], stats["ready"], stats["needs_subs"]), (0, 1, 0))
+        db.set_stage([disc_id], "needs_rip")
+        self.assertEqual(self.app.sync_jellyfin()["moved"], 0)          # the hand-picked stage stays
+        self.assertEqual(db.stats()["not_ripped"], 1)
+        for stage, key in (("needs_convert", "not_converted"), ("needs_subs", "needs_subs"), ("done", "ready")):
+            db.set_stage([disc_id], stage)
+            self.assertEqual(db.stats()[key], 1, stage)
+        self.assertEqual(db.stats()["needs_subs"], 0)
+        with self.assertRaises(ValueError):
+            db.set_stage([disc_id], "nonsense")
+
     def test_wrong_key_and_unconfigured(self):
         with self.assertRaises(SourceError):
             self.app.jellyfin().ping()

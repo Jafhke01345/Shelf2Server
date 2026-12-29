@@ -69,7 +69,7 @@ td.thumb{width:48px}
 td.thumb img,td.thumb .ph{width:40px;border-radius:4px}
 .acts{white-space:nowrap}
 .pager{display:flex;gap:10px;align-items:center;justify-content:center;margin-top:12px}
-.bulk{background:var(--panel2);border:1px solid var(--ac);border-radius:var(--r);padding:10px 14px;margin-bottom:12px}
+.bulk{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:20;width:max-content;max-width:calc(100% - 24px);box-shadow:0 8px 30px rgba(0,0,0,.5);background:var(--panel2);border:1px solid var(--ac);border-radius:var(--r);padding:10px 14px;margin-bottom:12px}
 /* dialog */
 dialog{background:var(--panel);color:var(--tx);border:1px solid var(--line);border-radius:var(--r);padding:20px;width:min(720px,94vw);max-height:92vh}
 dialog::backdrop{background:var(--scrim)}

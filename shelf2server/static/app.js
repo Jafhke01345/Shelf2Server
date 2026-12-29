@@ -737,7 +737,7 @@ function viewLibrary() {
       const r = await api('/api/export-all', { method: 'POST' });
       toast('Exported ' + r.exported + (r.failed_count ? ', ' + r.failed_count + ' failed: ' + r.failed[0].error : ''), r.failed_count ? 'bad' : 'ok'); load();
     }) }, 'Export new to Jellyfin folders'),
-    h('button', { 'data-adv': '1', onclick: guard(async () => { const r = await api('/api/jellyfin/sync', { method: 'POST' }); toast('Jellyfin has ' + r.matched + ' of your discs already.', 'ok'); load(); }) }, 'Check Jellyfin'),
+    h('button', { 'data-adv': '1', onclick: guard(async () => { const r = await api('/api/jellyfin/sync', { method: 'POST' }); toast('Jellyfin has ' + r.matched + ' of your discs already.' + (r.moved ? ' ' + r.moved + ' moved to Ready.' : ''), 'ok'); load(); }) }, 'Check Jellyfin'),
     h('a', { href: '/api/export.csv', download: '', 'data-adv': '1' }, h('button', { type: 'button' }, 'Download CSV')),
     importButton(load), h('button', { 'data-adv': '1', onclick: () => editDisc(null, load) }, 'Add by hand'), info);
   const noticeHost = h('div'), jfBox = h('div', { class: 'jfimport' });
@@ -885,7 +885,12 @@ function viewLibrary() {
     pager.replaceChildren(h('button', { disabled: d.page <= 1, onclick: () => { L.page--; load(); } }, 'Previous'), 'Page ' + d.page + ' of ' + pages,
       h('button', { disabled: d.page >= pages, onclick: () => { L.page++; load(); } }, 'Next'));
     bulk.hidden = !L.sel.size;
+    const stageSel = h('select', { 'aria-label': 'Stage to move to' }, [['needs_rip', 'Needs rip'], ['needs_convert', 'Needs convert'], ['needs_subs', 'Needs subtitles'], ['done', 'Ready in Jellyfin']].map(([v, n]) => h('option', { value: v }, n)));
+    stageSel.value = L.stage || 'done';
+    stageSel.onchange = () => { L.stage = stageSel.value; };
     bulk.replaceChildren(h('div', { class: 'row' }, h('b', {}, L.sel.size + ' selected'),
+      stageSel, h('button', { class: 'primary', onclick: guard(async () => { const r = await api('/api/discs/bulk', { method: 'POST', body: { action: 'stage', stage: stageSel.value, ids: [...L.sel] } }); toast('Moved ' + r.moved + (r.moved < L.sel.size ? '. Movies added from Jellyfin stay as they are.' : ''), 'ok'); L.sel.clear(); load(); }) }, 'Move'),
+      h('button', { onclick: () => { L.data.discs.forEach(x => L.sel.add(x.id)); load(); } }, 'Select all shown'),
       h('button', { onclick: guard(async () => { const r = await api('/api/discs/bulk', { method: 'POST', body: { action: 'export', ids: [...L.sel] } }); toast('Exported ' + r.exported + (r.failed_count ? '. ' + r.failed[0].error : ''), r.failed_count ? 'bad' : 'ok'); load(); }) }, 'Export selected'),
       h('button', { class: 'danger', onclick: guard(async () => { if (!await ask('Delete ' + L.sel.size + ' disc(s) from your library? Files already exported are not touched.', 'Delete', true)) return; await api('/api/discs/bulk', { method: 'POST', body: { action: 'delete', ids: [...L.sel] } }); L.sel.clear(); load(); }) }, 'Delete selected'),
       h('button', { onclick: () => { L.sel.clear(); load(); } }, 'Clear')));
@@ -901,7 +906,7 @@ function viewLibrary() {
     if (x.library_type === 'custom' && x.custom_category) tags.push(h('span', { class: 'tag' }, x.custom_category));
     if (x.origin === 'jellyfin') tags.push(h('span', { class: 'tag' }, 'From Jellyfin'));
     else { tags.push(x.ripped_at ? h('span', { class: 'tag ok' }, 'Ripped') : h('span', { class: 'tag warn' }, 'Needs rip'));
-      if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
+      if (x.converted_at) { tags.push(h('span', { class: 'tag ok' }, 'Converted')); tags.push(x.subs_at ? h('span', { class: 'tag ok', title: x.subs_note }, '.en.srt') : x.subs_note === 'Not needed' ? null : h('span', { class: 'tag sub', title: x.subs_note || 'English subtitles not added yet' }, 'Needs subs')); } else if (x.ripped_at) tags.push(h('span', { class: 'tag warn' }, 'Pending convert')); }
     if (x.in_jellyfin) tags.push(h('span', { class: 'tag ok' }, 'In Jellyfin'));
     if (x.norm_at) tags.push(h('span', { class: 'tag ok', title: x.norm_note }, 'Audio normalized'));
     const price = !x.include_in_value ? h('div', { class: 'pprice none' }, 'Not valued')
@@ -926,7 +931,7 @@ function viewLibrary() {
       h('td', { class: 'small' }, [x.genres, x.runtime, x.rating].filter(Boolean).join(' · ')),
       h('td', { class: 'small mono' }, !x.include_in_value ? 'Not valued' : x.price_median != null ? usd(x.price_median) + (x.price_kind === 'asking' ? ' ask' : '') : '—'),
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
-        x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
+        x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : x.subs_note === 'Not needed' ? null : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
         canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null, ' ',
         adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
