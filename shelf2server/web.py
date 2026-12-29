@@ -384,6 +384,22 @@ def restoration_devices(h):
     h.send_json(h.app.restoration.devices(refresh=True))
 
 
+@route("GET", "/api/restoration/library", role="operator")
+def restoration_library(h):
+    try:
+        h.send_json(h.app.restoration.library())
+    except RestorationError as exc:
+        raise HttpError(400, str(exc))
+
+
+@route("GET", "/api/restoration/browse", role="operator")
+def restoration_browse(h):
+    try:
+        h.send_json(h.app.restoration.browse(h.query.get("dir", "")))
+    except RestorationError as exc:
+        raise HttpError(400, str(exc))
+
+
 @route("POST", "/api/restoration/start")
 def restoration_start(h):
     body = h.json()

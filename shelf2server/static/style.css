@@ -73,6 +73,8 @@ td.thumb img,td.thumb .ph{width:40px;border-radius:4px}
 /* dialog */
 dialog{background:var(--panel);color:var(--tx);border:1px solid var(--line);border-radius:var(--r);padding:20px;width:min(720px,94vw);max-height:92vh}
 dialog::backdrop{background:var(--scrim)}
+.picker{display:grid;gap:6px;max-height:55vh;overflow:auto;margin:10px 0}
+.picker button{text-align:left;overflow-wrap:anywhere}
 .toasts{position:fixed;right:16px;bottom:16px;display:flex;flex-direction:column;gap:8px;z-index:20}
 .toast{background:var(--panel2);border:1px solid var(--line);border-left:4px solid var(--ac);padding:10px 14px;border-radius:8px;max-width:360px}
 .toast.bad{border-left-color:var(--bad)}.toast.ok{border-left-color:var(--ok)}

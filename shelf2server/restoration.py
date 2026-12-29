@@ -19,6 +19,7 @@ from .rip import find_tool
 
 log = logging.getLogger("shelf2server.restoration")
 ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating", "cancelling")
+VIDEO_TYPES = (".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts")
 PROFILES = {
     "dvd_live_action": {"label": "DVD · Live action", "source": "dvd", "model": "realesrgan-plus", "scale": 4, "native": True},
     # Much lighter network than realesrgan-plus. Needs a Video2X newer than 6.4.0.
@@ -34,6 +35,14 @@ PROFILES = {
 
 class RestorationError(Exception):
     pass
+
+
+def _inside(path, root):
+    try:
+        Path(path).resolve().relative_to(root)
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
 
 
 def _video2x_progress(text):
@@ -224,6 +233,51 @@ class RestorationService:
                     "hardware": hardware, "job": job,
                     "history": [dict(x) for x in self.history[-10:]][::-1]}
 
+    def _library_root(self):
+        from .jellyfin import root_for
+        try:
+            return root_for(self.app.config, "movie").resolve()
+        except Exception as exc:
+            raise RestorationError(str(exc))
+
+    def library(self, limit=5000):
+        """Every video in the Movies folder (the one Jellyfin reads), for the movie picker."""
+        root, found = self._library_root(), []
+        for folder, dirs, names in os.walk(str(root)):
+            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            for name in sorted(names):
+                path = Path(folder) / name
+                if name.startswith(".") or path.suffix.lower() not in VIDEO_TYPES or not _inside(path, root):
+                    continue
+                found.append({"path": str(path), "label": path.relative_to(root).as_posix()})
+                if len(found) >= limit:
+                    return {"files": found, "truncated": True}
+        found.sort(key=lambda f: f["label"].lower())
+        return {"files": found, "truncated": False}
+
+    def browse(self, rel=""):
+        """One folder of the Movies library. Nothing outside it can be listed."""
+        root = self._library_root()
+        here = root / str(rel or "")
+        if not _inside(here, root) or not here.is_dir():
+            raise RestorationError("That folder is not inside the Movies library")
+        here = here.resolve()
+        folders, files = [], []
+        try:
+            entries = sorted(here.iterdir(), key=lambda p: p.name.lower())
+        except OSError as exc:
+            raise RestorationError("Could not open that folder: %s" % (exc.strerror or exc))
+        for p in entries:
+            if p.name.startswith(".") or not _inside(p, root):
+                continue
+            if p.is_dir():
+                folders.append({"name": p.name, "dir": p.resolve().relative_to(root).as_posix()})
+            elif p.suffix.lower() in VIDEO_TYPES:
+                files.append({"name": p.name, "path": str(p)})
+        name = "" if here == root else here.relative_to(root).as_posix()
+        return {"dir": name, "path": str(here), "parent": None if not name else "/".join(name.split("/")[:-1]),
+                "folders": folders, "files": files}
+
     def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
         if profile not in PROFILES:
             raise RestorationError("Choose a supported restoration profile")
@@ -243,7 +297,7 @@ class RestorationService:
             output = Path(output).expanduser().resolve() if output else None
         except (OSError, ValueError, RuntimeError):
             raise RestorationError("That file path is not valid")
-        if not source.is_file() or source.suffix.lower() not in (".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts"):
+        if not source.is_file() or source.suffix.lower() not in VIDEO_TYPES:
             raise RestorationError("Choose an existing supported video file")
         # Keep arbitrary paths out of this API: source must live under the configured movie library.
         from .jellyfin import root_for

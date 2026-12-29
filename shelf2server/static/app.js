@@ -368,14 +368,80 @@ function fillPresetSelect(sel, pr, current) {
 function presetHint(pr, name) { return (pr.popular.find(p => p.name === name) || {}).hint || ''; }
 
 /* ---------- RIP (MakeMKV + HandBrake) ---------- */
+/* Choose a video, or a folder, inside the Movies library. The browser cannot hand over real paths, so the server lists them. */
+function pickFromLibrary(wantFolder, start, onPick) {
+  const dlg = $('#dlg'), box = h('div', { class: 'picker' }), where = h('p', { class: 'small muted mono' });
+  const open = guard(async dir => {
+    const r = await api('/api/restoration/browse?' + new URLSearchParams({ dir }));
+    where.textContent = r.path;
+    const item = (text, onclick) => h('button', { type: 'button', onclick }, text);
+    box.replaceChildren(...[r.parent === null ? null : item('⬆ Up one folder', () => open(r.parent)),
+      ...r.folders.map(f => item('📁 ' + f.name, () => open(f.dir))),
+      ...(wantFolder ? [] : r.files.map(f => item('🎞 ' + f.name, () => { dlg.close(); onPick(f.path); }))),
+      !r.folders.length && (wantFolder || !r.files.length) ? h('p', { class: 'muted small' }, wantFolder ? 'No folders inside this one.' : 'No videos here.') : null].filter(Boolean));
+    use.onclick = () => { dlg.close(); onPick(r.path); };
+  });
+  const use = h('button', { type: 'button', class: 'primary' }, 'Use this folder');
+  dlg.replaceChildren(h('h2', {}, wantFolder ? 'Choose where to save' : 'Choose a video'), where, box,
+    h('div', { class: 'row' }, wantFolder ? use : null, h('button', { type: 'button', onclick: () => dlg.close() }, 'Cancel')));
+  dlg.showModal();
+  open(start || '');
+}
+
+/* The form that starts an upscale, shared by both upscaling pages. */
+function upscaleForm(st, title, onStarted) {
+  let source = '', folder = '';
+  const list = h('select', { 'aria-label': 'Movies on your server' }, h('option', { value: '' }, 'Looking in your Movies folder…'));
+  const chosen = h('p', { class: 'small mono muted' }, 'Nothing chosen yet.');
+  const saveTo = h('p', { class: 'small mono muted' }, 'Same folder as the movie');
+  const name = h('input', { type: 'text', 'aria-label': 'New file name', placeholder: 'Movie - Restored.mkv', autocomplete: 'off' });
+  const profile = h('select', {}, Object.entries(st.profiles || {}).map(([key, p]) => h('option', { value: key }, p.label)));
+  const deint = h('select', {}, h('option', { value: 'auto' }, 'Automatic (deinterlace if needed, keeps every frame)'), h('option', { value: 'film' }, 'Film on DVD (remove 3:2 pulldown)'), h('option', { value: 'off' }, 'Keep original frame structure'), h('option', { value: 'force' }, 'Force deinterlace'));
+  const parts = path => { const i = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')); return [path.slice(0, i), path.slice(i + 1)]; };
+  const choose = path => {
+    source = path; folder = '';
+    chosen.textContent = path || 'Nothing chosen yet.';
+    saveTo.textContent = path ? parts(path)[0] : 'Same folder as the movie';
+    name.value = path ? parts(path)[1].replace(/\.[^.]+$/, '') + ' - Restored.mkv' : '';
+    list.value = [...list.options].some(o => o.value === path) ? path : '';
+  };
+  list.onchange = () => choose(list.value);
+  api('/api/restoration/library').then(r => {
+    list.replaceChildren(h('option', { value: '' }, r.files.length ? 'Pick a movie (' + r.files.length + (r.truncated ? '+' : '') + ' found)…' : 'No videos in your Movies folder yet'),
+      ...r.files.map(f => h('option', { value: f.path }, f.label)));
+    list.value = [...list.options].some(o => o.value === source) ? source : '';
+  }).catch(e => list.replaceChildren(h('option', { value: '' }, e.message)));
+  const start = guard(async () => {
+    if (!source) throw new Error('Choose a movie first');
+    let file = name.value.trim();
+    if (file && !/\.mkv$/i.test(file)) file += '.mkv';
+    const output = file ? (folder || parts(source)[0]) + '/' + file : null;
+    await api('/api/restoration/start', { method: 'POST', body: { source, output, profile: profile.value, deinterlace: deint.value } });
+    toast('Restoration started'); await onStarted();
+  });
+  return h('div', { class: 'card' }, h('h2', {}, title),
+    h('label', {}, 'Movie to upscale'), list,
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => pickFromLibrary(false, '', choose) }, 'Browse…')), chosen,
+    h('label', {}, 'Save to folder'), saveTo,
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => pickFromLibrary(true, '', path => { folder = path; saveTo.textContent = path; }) }, 'Choose folder…')),
+    h('label', {}, 'New file name'), name,
+    h('label', {}, 'Restoration profile'), profile, h('label', {}, 'Interlacing'), deint,
+    h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration')));
+}
+
+/* The same form on the DVD page, for movies already ripped to the server. Progress is shown on the other page. */
+async function upscaleRipped() {
+  const token = S.viewToken;
+  let st; try { st = await api('/api/restoration'); } catch (e) { return; }
+  if (S.view !== 'rip' || S.viewToken !== token) return;
+  $('#view').append(upscaleForm(st, 'Upscale a ripped movie', () => { location.hash = '#restoration'; }));
+}
+
 async function viewRestoration() {
   const viewToken = S.viewToken;
   const st = await api('/api/restoration');
   if (S.view !== 'restoration' || S.viewToken !== viewToken) return;
-  const source = h('input', { type: 'text', placeholder: '/path/to/Movies/Movie/Movie.mkv', autocomplete: 'off' });
-  const output = h('input', { type: 'text', placeholder: 'Optional output path (default: Movie - Restored.mkv)', autocomplete: 'off' });
-  const profile = h('select', {}, Object.entries(st.profiles || {}).map(([key, p]) => h('option', { value: key }, p.label)));
-  const deint = h('select', {}, h('option', { value: 'auto' }, 'Automatic (deinterlace if needed, keeps every frame)'), h('option', { value: 'film' }, 'Film on DVD (remove 3:2 pulldown)'), h('option', { value: 'off' }, 'Keep original frame structure'), h('option', { value: 'force' }, 'Force deinterlace'));
   const status = h('div', { class: 'job' });
   const tools = h('p', { class: 'small muted' }, 'Checking FFmpeg, ffprobe and Video2X…');
   let refreshBusy = false;
@@ -431,16 +497,8 @@ async function viewRestoration() {
       }
     }
   };
-  const start = guard(async () => {
-    if (!source.value.trim()) throw new Error('Enter the full path to a movie file inside the configured Movies library');
-    await api('/api/restoration/start', { method: 'POST', body: { source: source.value.trim(), output: output.value.trim() || null, profile: profile.value, deinterlace: deint.value } });
-    toast('Restoration started'); await refresh();
-  });
   $('#view').append(h('h2', {}, 'Home Movie Upscaling'), h('p', { class: 'muted small' }, 'Upscale family recordings and personal videos. Other restoration engines and processing controls stay available here under the hood; this workflow never changes your source file.'),
-    h('div', { class: 'card' }, h('h2', {}, 'Upscale a home movie'), h('label', {}, 'Source file path'), source,
-      h('label', {}, 'Output file path'), output, h('label', {}, 'Restoration profile'), profile,
-      h('label', {}, 'Interlacing'), deint, h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
-      h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration'))),
+    upscaleForm(st, 'Upscale a home movie', refresh),
     h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status));
   renderJob(st.job);
   await refresh();
@@ -450,6 +508,7 @@ async function viewRip() {
   if (!S.rip.makemkv) {
     $('#view').append(h('h2', {}, 'DVD Upscaling'), h('div', { class: 'card' }, h('p', {}, 'MakeMKV was not found, so discs cannot be ripped here yet.'),
       h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { location.hash = '#setup'; } }, 'Check my setup'))));
+    await upscaleRipped();
     return;
   }
   const [st, dd, pr] = await Promise.all([api('/api/rip'), api('/api/discs?' + new URLSearchParams({ kind: 'movie', sort: 'title', order: 'asc', per: 200 })),
@@ -562,6 +621,7 @@ async function viewRip() {
     waitBox, h('div', { class: 'card' }, h('h2', {}, 'Progress'), jobBox, histBox), ...(adv() ? [subsCard()] : []));
   if (!adv()) { $('#ripform').remove(); $('#view h2').textContent = 'Processing'; }
   renderJob(st);
+  await upscaleRipped();
   if (R.wasActive) tick(); else if (adv()) loadDrives();
 }
 

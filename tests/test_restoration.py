@@ -216,6 +216,25 @@ class RestorationEndToEnd(AppCase):
             self.restore(self.make("Home (2001).mp4"))
         self.assertIn(100.0, seen)
 
+    def test_picker_lists_only_the_movies_folder(self):
+        movie = self.make("Home (2001).mkv")
+        (self.movies / "notes.txt").write_text("x")
+        outside = Path(self.tmp) / "secret.mkv"
+        outside.write_bytes(b"x")
+        try:
+            (self.movies / "link.mkv").symlink_to(outside)
+        except OSError:
+            pass                                    # no symlinks on this system
+        r = self.app.restoration
+        self.assertEqual([f["label"] for f in r.library()["files"]], ["Home (2001)/Home (2001).mkv"])
+        top = r.browse("")
+        self.assertEqual((top["parent"], [f["name"] for f in top["folders"]]), (None, ["Home (2001)"]))
+        inner = r.browse("Home (2001)")
+        self.assertEqual((inner["parent"], [f["path"] for f in inner["files"]]), ("", [str(movie.resolve())]))
+        for bad in ("..", "/", "Home (2001)/../..", "nope"):
+            with self.assertRaises(RestorationError):
+                r.browse(bad)
+
     def test_cancel_is_not_reported_as_a_failure(self):
         def killed(args, timeout=86400, on_output=None):
             if "-i" not in args:
