@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Settings is now a dashboard: pick a category on the left (across the top on phones) and only its settings are shown.
 - Tidy folders now renames videos and subtitles to `Title (Year)`, matching disc rips, cleans up messy one-movie folders, and picks up loose subtitles with the same title and year. The preview shows each rename. Turn it off in Settings to keep file names.
 - Upscaling: Browse and Choose folder open the desktop's own file window (KDE, GNOME, macOS, Windows).
 - Export looks for the movie you already have and writes its .nfo and poster beside it.

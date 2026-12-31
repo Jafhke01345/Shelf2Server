@@ -1343,33 +1343,57 @@ async function viewSettings() {
   })();
   const extra = isAdmin() ? newSettingsCards(c, save) : {};
   const setupCode = S.setupTokenRequired && !c.password_set ? h('input', { placeholder: 'Setup code from the server console' }) : null;
-  if (!isAdmin()) {
-    view.replaceChildren(...[h('h2', {}, 'Settings'), h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'), h('label', {}, 'Theme'), themeSel, h('label', { class: 'row' }, soundBox, ' Play sounds when a scan is saved, needs review or fails')),
-      accountCard(), h('p', { class: 'muted small' }, 'Other settings are managed by an admin.')].filter(Boolean));
-    return;
-  }
-  view.replaceChildren(...[
-    h('h2', {}, 'Settings'),
-    h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
+  const appearanceCard = h('div', { class: 'card' }, h('h2', {}, 'Appearance and sound'),
       h('label', {}, 'Theme'), themeSel,
       h('label', { class: 'row' }, soundBox, ' Play sounds when a scan is saved, needs review or fails'),
       h('div', { class: 'row' }, h('button', { class: 'sm', onclick: () => { const was = S.muted; S.muted = false; beep('ok'); S.muted = was; if (was) toast('Sound is off. Tick the box to turn it on.'); } }, 'Play test sound')),
-      h('p', { class: 'muted small' }, 'These two are saved in this browser only.')),
-    ifaceCard,
-    hardwareCard,
-    section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
-    section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus),
-    section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
-    S.rip.makemkv ? extra.hands : null, extra.notify,
-    ...(adv() ? [tidyCard, priceCard, ripCard, subsSet, audioCard] : []),
-    h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
-    extra.offsite,
-    c.password_set ? accountCard() : h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, 'No password. Set one before letting other devices on your network use this. It creates the account \u201cadmin\u201d; add more people under Admin afterwards.'),
+      h('p', { class: 'muted small' }, 'These two are saved in this browser only.'));
+  let groups;
+  if (!isAdmin()) {
+    groups = [['general', 'General', [appearanceCard]],
+      ['account', 'Account', [accountCard(), h('p', { class: 'muted small' }, 'Other settings are managed by an admin.')]]];
+  } else {
+    groups = [
+      ['general', 'General', [appearanceCard, ifaceCard,
+        h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.'))]],
+      ['matching', 'Matching and Jellyfin', [
+        section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
+        section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus)]],
+      ['files', 'Folders and cleanup', [
+        section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
+        adv() ? tidyCard : null]],
+      ['ripping', 'Ripping and processing', [S.rip.makemkv ? extra.hands : null, ...(adv() ? [ripCard, subsSet, audioCard] : [])]],
+      ['upscaling', 'Upscaling hardware', [hardwareCard]],
+      ['prices', 'Prices', [adv() ? priceCard : null]],
+      ['notifications', 'Notifications', [extra.notify]],
+      ['backups', 'Backups', [
+        h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
+        extra.offsite]],
+      ['account', 'Account and security', [
+        c.password_set ? accountCard() : h('div', { class: 'card' }, h('h2', {}, 'Password'), h('p', { class: 'muted small' }, 'No password. Set one before letting other devices on your network use this. It creates the account \u201cadmin\u201d; add more people under Admin afterwards.'),
       h('div', { class: 'row' }, setupCode, pwNew, h('button', { class: 'primary', onclick: guard(async () => { await api('/api/password', { method: 'POST', body: { new: pwNew.value, setup_token: setupCode ? setupCode.value : undefined } }); toast('Password set. You are signed in as admin.', 'ok'); boot(); }) }, 'Set password'))),
-    adv() || c.oidc_issuer ? extra.sso : null, adv() ? extra.security : null,
-    h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.'))].filter(Boolean));
+        adv() || c.oidc_issuer ? extra.sso : null, adv() ? extra.security : null]],
+    ];
+  }
+  settingsDashboard(view, groups);
   auto.addEventListener('change', () => save({ auto_save: auto.checked }, 'Saved', null));
-  loadBk();
+  if (isAdmin()) loadBk();
+}
+
+// Categories down the left, one category's cards on the right. The address is #settings/<id>, so Back and reload work.
+// Every category is built up front and only hidden, so half-typed fields survive switching between them.
+function settingsDashboard(view, groups) {
+  const shown = groups.map(([id, name, cards]) => [id, name, cards.filter(Boolean)]).filter(g => g[2].length);
+  const panels = shown.map(([id, name, cards]) => h('section', { class: 'settings-panel', 'aria-label': name }, h('h3', { class: 'settings-title' }, name), ...cards));
+  const tabs = shown.map(([id, name]) => h('button', { type: 'button', onclick: () => { history.pushState(null, '', '#settings/' + id); show(id); window.scrollTo(0, 0); } }, name));
+  const show = wanted => {
+    const at = Math.max(0, shown.findIndex(g => g[0] === wanted));
+    panels.forEach((p, i) => { p.hidden = i !== at; });
+    tabs.forEach((t, i) => { t.classList.toggle('on', i === at); if (i === at) t.setAttribute('aria-current', 'page'); else t.removeAttribute('aria-current'); });
+  };
+  view.replaceChildren(h('h2', {}, 'Settings'), h('div', { class: 'settings-dash' },
+    h('nav', { class: 'settings-nav', 'aria-label': 'Settings categories' }, ...tabs), h('div', {}, ...panels)));
+  show(location.hash.split('/')[1]);
 }
 
 const put = (el, ...kids) => el.replaceChildren(...kids.flat(Infinity).filter(k => k != null && k !== false));
