@@ -816,10 +816,10 @@ function viewLibrary() {
   }) }, 'Add Jellyfin movies');
   actions.insertBefore(jfImport, actions.querySelector('a'));
   const tidyBox = h('div', { class: 'jfimport' });
-  const tidyBtn = h('button', { 'data-adv': '1', title: 'Gives every movie in your Movies folder its own folder (Title (Year) [tmdbid-N]) and moves its subtitles and same-named files in with it. File names are kept.', onclick: guard(async () => {
+  const tidyBtn = h('button', { 'data-adv': '1', title: 'Gives every movie in your Movies folder its own folder (Title (Year) [tmdbid-N]) and moves its subtitles and same-named files in with it.', onclick: guard(async () => {
     if (S.config.tidy_preview) await api('/api/tidy/start', { method: 'POST', body: { apply: false } });
     else {
-      if (!await ask('Give every movie in your Movies folder its own folder now? Videos, subtitles and same-named files are moved, never overwritten or renamed, and an undo file is saved so you can reverse it.', 'Tidy folders')) return;
+      if (!await ask('Give every movie in your Movies folder its own folder now? Videos, subtitles and same-named files are moved (and renamed to match the movie, if that is on in Settings), never overwritten, and an undo file is saved so you can reverse it.', 'Tidy folders')) return;
       await api('/api/tidy/start', { method: 'POST', body: { apply: true } });
     }
     S.tidyWatched = true; watchTidy();
@@ -1108,10 +1108,10 @@ function showTidyPreview(st, close, apply) {
     ...[h('p', {}, j.to_move ? j.to_move + ' movies will get their own folder' + (j.skipped ? '; ' + j.skipped + ' will be skipped' : '') + (j.organized ? '; ' + j.organized + ' folders already hold one movie and are left alone' : '') + '. Nothing has moved yet.'
         : 'Nothing needs moving.' + (j.skipped ? ' ' + j.skipped + ' files could not be matched.' : '')),
       moves.length ? h('div', { class: 'tidylist' }, moves.map(g => h('details', {}, h('summary', {}, h('b', {}, g.folder), ' ', h('span', { class: 'muted small' }, g.moves.length + ' file' + (g.moves.length === 1 ? '' : 's') + ' · matched by ' + g.source)),
-        h('ul', { class: 'small' }, g.moves.map(m => h('li', {}, rel(m.from) + (m.kind === 'video' ? '' : ' (' + m.kind + ')'))), g.reason ? h('li', { class: 'msg bad' }, g.reason) : null)))) : null,
+        h('ul', { class: 'small' }, g.moves.map(m => h('li', {}, rel(m.from) + (rel(m.to) === rel(m.from) ? '' : ' → ' + rel(m.to)) + (m.kind === 'video' ? '' : ' (' + m.kind + ')'))), g.reason ? h('li', { class: 'msg bad' }, g.reason) : null)))) : null,
       skips.length ? h('details', {}, h('summary', {}, skips.length + ' skipped'), h('ul', { class: 'small' }, skips.slice(0, 60).map(g => h('li', {}, g.title + ': ' + g.reason)))) : null,
       st.plan_truncated ? h('p', { class: 'muted small' }, 'Showing the first ' + plan.length + '; the rest are handled the same way.') : null,
-      h('p', { class: 'muted small' }, 'File names are kept. Nothing is overwritten. An undo file is saved when you apply.'),
+      h('p', { class: 'muted small' }, (st.rename ? 'Files are renamed to match the movie.' : 'File names are kept.') + ' Nothing is overwritten. An undo file is saved when you apply.'),
       h('div', { class: 'row' }, j.to_move ? h('button', { class: 'primary', onclick: apply }, 'Apply (' + j.to_move + ' movies)') : null, h('button', { onclick: close }, j.to_move ? 'Cancel' : 'Close'))].filter(Boolean));
   dlg.onclose = null; dlg.showModal();
 }
@@ -1245,8 +1245,11 @@ async function viewSettings() {
       }) }, 'Save'), t('compsniper'), t('ebay')), m1); })());
   const tidyPrev = h('input', { type: 'checkbox' }); tidyPrev.checked = c.tidy_preview !== false;
   tidyPrev.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { tidy_preview: tidyPrev.checked } }); toast(tidyPrev.checked ? 'Cleanup will show a preview first' : 'Cleanup will run as soon as you confirm', 'ok'); });
+  const tidyRen = h('input', { type: 'checkbox' }); tidyRen.checked = c.tidy_rename !== false;
+  tidyRen.onchange = guard(async () => { S.config = await api('/api/config', { method: 'PUT', body: { tidy_rename: tidyRen.checked } }); toast(tidyRen.checked ? 'Cleanup will rename files to match the movie' : 'Cleanup will keep file names', 'ok'); });
   const tidyCard = h('div', { class: 'card' }, h('h2', {}, 'Folder cleanup'),
-    h('p', { class: 'muted small' }, 'The Tidy folders button in the Library gives every movie in your Movies folder its own folder, named Title (Year) [tmdbid-N], and moves its subtitles and same-named files in with it. Video names are kept, nothing is overwritten, folders that already hold one movie are left alone, and every run can be undone.'),
+    h('p', { class: 'muted small' }, 'The Tidy folders button in the Library gives every movie in your Movies folder its own folder, named Title (Year) [tmdbid-N], and moves its subtitles and same-named files in with it. Nothing is overwritten and every run can be undone.'),
+    h('label', { class: 'row' }, tidyRen, ' Rename videos and subtitles to Title (Year), like a disc rip'),
     h('label', { class: 'row' }, tidyPrev, ' Show a preview and wait for Apply before moving any files'));
   const ffPath = h('input', { value: c.ffmpeg_path || '', placeholder: 'Leave blank to find ffmpeg automatically' });
   const normOn = h('input', { type: 'checkbox' }); normOn.checked = c.audio_norm_enabled !== false;

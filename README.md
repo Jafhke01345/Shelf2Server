@@ -165,7 +165,8 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 
 - Scope: every video found under the Movies folder you set in Settings (not the rest of the disk). Needs your TMDB key.
 - Matching: your Jellyfin library first (if connected), then the file name checked against TMDB. If it is not sure, or the year does not fit, the file is skipped and listed with the reason.
-- Safe by default: a preview shows what would move and nothing changes until you press Apply (Settings: "Show a preview and wait for Apply"). Original file names are kept, files are never overwritten, and a folder that already holds one movie is left alone.
+- Names: videos and subtitles are renamed `Title (Year)`, the same as a disc rip, including messy folders that already hold one movie. Loose subtitles with a different name are taken along when their title and year match. Several versions of one movie keep their names. Turn renaming off in Settings to keep every file name.
+- Safe by default: a preview shows what would move and nothing changes until you press Apply (Settings: "Show a preview and wait for Apply"). Files are never overwritten.
 - Undo: every run saves an undo file in `data/tidy` (the newest 20 are kept) and the Library shows an Undo button. Files that changed since are left where they are.
 - Afterwards run a library scan in Jellyfin so it sees the new folders. Jellyfin may treat moved files as new items, so watched marks could need checking.
 

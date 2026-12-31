@@ -36,7 +36,7 @@ class TidyCase(AppCase):
         super().setUp()
         self.root = Path(self.tmp) / "Movies"
         self.root.mkdir()
-        self.app.config.update({"movies_dir": str(self.root), "tmdb_api_key": "k" * 32})
+        self.app.config.update({"movies_dir": str(self.root), "tmdb_api_key": "k" * 32, "tidy_rename": False})
 
     def touch(self, rel, data=b"x"):
         p = self.root / rel
@@ -163,6 +163,41 @@ class Layouts(TidyCase):
         self.assertIn("The Matrix (1999) [tmdbid-603]/The Matrix (1999).mkv", self.tree())
         self.assertFalse((self.root / "Collections").exists())                       # emptied parents are removed up to the Movies folder
         self.assertTrue(self.root.exists())
+
+
+class Renaming(TidyCase):
+    def setUp(self):
+        super().setUp()
+        self.app.config.update({"tidy_rename": True})
+
+    def test_loose_movies_match_the_disc_rip_layout_and_undo_restores_names(self):
+        self.touch("The.Matrix.1999.1080p.BluRay.x264.mkv"); self.touch("The.Matrix.1999.1080p.BluRay.x264.eng.forced.srt")
+        self.touch("The Matrix (1999).en.srt"); self.touch("Unrelated (2005).srt")
+        before = self.tree()
+        self.run_tidy()
+        d = "The Matrix (1999) [tmdbid-603]/The Matrix (1999)"
+        self.assertEqual(self.tree(), [d + ".en.srt", d + ".eng.forced.srt", d + ".mkv", "Unrelated (2005).srt"])
+        self.app.tidy.undo()
+        self.assertEqual(self.tree(), before)
+
+    def test_a_messy_folder_is_renamed_with_everything_in_it(self):
+        self.touch("The.Matrix.1999.720p/The.Matrix.1999.720p.mkv"); self.touch("The.Matrix.1999.720p/Subs/english.srt")
+        self.touch("The.Matrix.1999.720p/poster.jpg"); self.touch("The.Matrix.1999.720p/English.srt")
+        before = self.tree()
+        self.run_tidy()
+        d = "The Matrix (1999) [tmdbid-603]/"
+        self.assertEqual(self.tree(), [d + "Subs/english.srt", d + "The Matrix (1999).English.srt", d + "The Matrix (1999).mkv", d + "poster.jpg"])
+        self.assertFalse((self.root / "The.Matrix.1999.720p").exists())
+        self.app.tidy.undo()
+        self.assertEqual(self.tree(), before)
+
+    def test_messy_file_in_a_correct_folder_is_renamed_and_a_second_run_does_nothing(self):
+        self.touch("The Matrix (1999) [tmdbid-603]/the.matrix.1999.mkv")
+        self.run_tidy()
+        self.assertEqual(self.tree(), ["The Matrix (1999) [tmdbid-603]/The Matrix (1999).mkv"])
+        st = self.run_tidy()
+        self.assertIn("already tidy", st["job"]["message"])
+        self.assertEqual(st["job"]["organized"], 1)
 
 
 class Safety(TidyCase):

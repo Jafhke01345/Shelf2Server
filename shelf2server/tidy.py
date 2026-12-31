@@ -2,13 +2,13 @@
 
 What it does, in order: it finds every video under the Movies folder; works out which movie each one is (from Jellyfin
 when it is connected, else from the file name checked against TMDB, and only when TMDB gives one sure answer); then moves
-the video and its same-named files (subtitles, .nfo, artwork) into a folder named the way Jellyfin likes. File names are
-kept exactly as they are.
+the video and its subtitles, .nfo and artwork into a folder named the way Jellyfin likes. With `tidy_rename` on (the default)
+the files are renamed `Title (Year)` as a disc rip would be; off, names are kept exactly as they are.
 
 Safety rules, all enforced here and covered by tests:
   * nothing is ever overwritten; a move whose destination exists is skipped
   * only files inside the configured Movies folder are touched, and symlinks are skipped
-  * a folder that already holds one movie (or several versions of the same movie) is left alone
+  * several versions of one movie keep their own names; with renaming off, a folder that holds one movie is left alone
   * the plan can be previewed before anything moves, and every run writes an undo file
   * an emptied source folder is removed only if it is really empty
 """
@@ -38,6 +38,8 @@ NOISE = re.compile(r"\b(2160p|1080p|1080i|720p|480p|576p|4k|uhd|hdr10?|dv|bluray
 ID_TAG = re.compile(r"[\[{(]\s*tmdb(?:id)?\s*[-=: ]\s*(\d+)\s*[\]})]", re.I)
 YEAR = re.compile(r"(?<!\d)((?:19|20)\d\d)(?!\d)")
 UNDO_KEEP = 20
+LANG_TAGS = re.compile(r"((?:(?:^|[._ -])(?:en|eng|english|es|spa|spanish|fr|fre|fra|french|de|ger|deu|german|it|ita|italian|pt|por|portuguese|nl|dut|nld|sv|swe|no|nor|da|dan|fi|fin|"
+                       r"pl|pol|ru|rus|ja|jpn|ko|kor|zh|chi|zho|ar|ara|forced|sdh|cc|hi|default))+)$", re.I)
 
 
 class TidyError(Exception):
@@ -94,6 +96,16 @@ def sidecars_for(video, siblings):
     return sorted(out)
 
 
+def loose_subtitle(sub, title, year):
+    """A subtitle named differently from its video (`Movie.Name.1999.eng.srt` beside `Movie Name (1999).mkv`): it belongs to the movie
+    only when its name gives the same title and year. Returns the language/forced tags to keep, or None."""
+    t, y, _ = guess(LANG_TAGS.sub("", sub.stem))
+    if not year or y != str(year) or normalize(t) != normalize(title):
+        return None
+    m = LANG_TAGS.search(sub.stem)
+    return "".join("." + w for w in re.split(r"[._ -]+", m.group(1)) if w) if m else ""
+
+
 def _is_video(p):
     return p.suffix.lower() in VIDEO_EXT and not SKIP_STEM.search(p.stem)
 
@@ -144,7 +156,8 @@ class TidyService:
         with self.lock:
             job = dict(self.job) if self.job else None
             plan = list(self.plan)
-        out = {"job": job, "undo": self.last_undo(), "preview": bool(self.app.config.get("tidy_preview"))}
+        out = {"job": job, "undo": self.last_undo(), "preview": bool(self.app.config.get("tidy_preview")),
+               "rename": bool(self.app.config.get("tidy_rename"))}
         if job:
             out["plan"] = plan[:limit]
             out["plan_truncated"] = max(0, len(plan) - limit)
@@ -298,12 +311,13 @@ class TidyService:
     def _make_plan(self, root):
         folders = scan(root)
         rootp = root.resolve()
+        rename = bool(self.app.config.get("tidy_rename"))
         units, organized = [], 0
         for d, files in folders.items():
             vids = [p for p in files if _is_video(p)]
             if d.resolve() == rootp:
                 units += [(v, files, True) for v in vids]
-            elif len(vids) == 1:
+            elif len(vids) == 1 and (not rename or any(o != d and d in o.parents for o in folders)):
                 organized += 1
             else:
                 units += [(v, files, False) for v in vids]
@@ -328,7 +342,7 @@ class TidyService:
         for d in {v.parent for v, _, loose in units if not loose}:
             ids = {ident[v][0] for v, _, loose in units if v.parent == d and len(ident[v]) == 4}
             vcount = len([1 for v, _, loose in units if v.parent == d])
-            if len(ids) == 1 and vcount == len([1 for v, _, _ in units if v.parent == d and len(ident[v]) == 4]):
+            if len(ids) == 1 and vcount > 1 and vcount == len([1 for v, _, _ in units if v.parent == d and len(ident[v]) == 4]):
                 organized += 1
                 units = [u for u in units if u[0].parent != d]
         groups = {}
@@ -339,11 +353,15 @@ class TidyService:
             g = groups.setdefault(tid, {"tmdb_id": tid, "title": title, "year": year, "source": source, "units": []})
             g["units"].append((video, files))
         for tid, g in sorted(groups.items(), key=lambda kv: (kv[1]["title"], kv[0])):
-            plan.append(self._group_plan(root, g))
+            item = self._group_plan(root, g, rename)
+            if item["status"] == "tidy":
+                organized += 1
+            else:
+                plan.append(item)
         plan.sort(key=lambda g: (g["status"] != "move", g["title"].lower()))
         return plan, organized
 
-    def _group_plan(self, root, g):
+    def _group_plan(self, root, g, rename):
         name = folder_name(g["title"], g["year"], g["tmdb_id"])
         out = {"title": g["title"], "year": g["year"], "tmdb_id": g["tmdb_id"], "source": g["source"], "folder": name, "status": "move", "reason": "",
                "moves": [], "from_dir": str(g["units"][0][0].parent)}
@@ -351,14 +369,45 @@ class TidyService:
             out.update(status="skip", reason="Could not make a folder name")
             return out
         target = root / name
-        if target.is_dir() and any(_is_video(p) for p in target.iterdir() if p.is_file()):
+        mine = {v for v, _ in g["units"]}
+        if target.is_dir() and any(_is_video(p) and p not in mine for p in target.iterdir() if p.is_file()):
             out.update(status="skip", reason="That movie already has a folder with a video in it (maybe a duplicate copy)")
             return out
-        taken = set()
+        # One video gets the movie's own name, like a disc rip. Several versions keep theirs, which is what tells them apart.
+        base = folder_name(g["title"], g["year"]) if rename and len(g["units"]) == 1 else ""
+        taken, ok = set(), False
         for video, files in g["units"]:
-            moves = [(video, "video")] + [(p, "subtitle" if p.suffix.lower() in SUB_EXT else "other") for p in sidecars_for(video, files)]
-            for src, kind in moves:
-                dest = target / src.name
+            moves = [(video, "video", base + video.suffix.lower() if base else video.name)]
+            for p in sidecars_for(video, files):
+                kind = "subtitle" if p.suffix.lower() in SUB_EXT else "other"
+                moves.append((p, kind, base + p.name[len(video.stem):] if base else p.name))
+            used = {m[0] for m in moves}
+            own_folder = rename and base and video.parent.resolve() != root.resolve() and len([p for p in files if _is_video(p)]) == 1
+            if rename and base:
+                others = [p for p in files if p not in used and p.suffix.lower() in SUB_EXT]
+                videos = [p for p in files if _is_video(p)]
+                for p in others:
+                    tags = loose_subtitle(p, g["title"], g["year"])
+                    if tags is None and own_folder:                 # the only movie in that folder, so its subtitles are this movie's
+                        m = LANG_TAGS.search(p.stem)
+                        tags = "".join("." + w for w in re.split(r"[._ -]+", m.group(1)) if w) if m else ""
+                    elif tags is not None and len([v for v in videos if loose_subtitle(v, g["title"], g["year"]) is not None]) > 1:
+                        tags = None                                 # two copies of the movie here: no telling whose it is
+                    if tags is not None:
+                        moves.append((p, "subtitle", base + tags + p.suffix.lower()))
+                        used.add(p)
+            if own_folder:                                          # bring everything else along, subfolders such as Subs/ too
+                for cur, dirs, names in os.walk(str(video.parent), followlinks=False):
+                    dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(cur, d))]
+                    for f in sorted(names):
+                        p = Path(cur, f)
+                        if p not in used and not os.path.islink(str(p)):
+                            moves.append((p, "other", str(p.relative_to(video.parent))))
+            for src, kind, new_name in moves:
+                dest = target / new_name
+                if dest == src:
+                    ok = ok or kind == "video"
+                    continue
                 key = str(dest).lower()
                 if dest.exists() or key in taken:
                     out["reason"] = "Skipped a file because one with that name is already in the destination: " + src.name
@@ -367,7 +416,10 @@ class TidyService:
                     continue
                 taken.add(key)
                 out["moves"].append({"from": str(src), "to": str(dest), "kind": kind})
-        if not any(m["kind"] == "video" for m in out["moves"]):
+                ok = ok or kind == "video"
+        if not out["moves"] and ok and not out["reason"]:
+            out["status"] = "tidy"                                  # already exactly as it should be
+        elif not ok:
             out.update(status="skip", moves=[], reason=out["reason"] or "Nothing to move")
         return out
 
@@ -401,6 +453,9 @@ class TidyService:
                     problems.append("%s: skipped %s (it changed since the preview)" % (g["title"], src.name))
                     continue
                 try:
+                    if dest.parent != target and not dest.parent.is_dir():
+                        dest.parent.mkdir(parents=True)
+                        created.append(str(dest.parent))
                     os.rename(str(src), str(dest))
                 except OSError:
                     try:
@@ -512,7 +567,7 @@ class TidyService:
             if dest.suffix.lower() in VIDEO_EXT:
                 self.app.db.repoint_video(str(src), str(dest))
             restored += 1
-        for c in reversed(data.get("created", [])):
+        for c in sorted(data.get("created", []), key=len, reverse=True):
             try:
                 if _inside(root, Path(c)):
                     Path(c).rmdir()
