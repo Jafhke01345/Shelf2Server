@@ -21,6 +21,7 @@ import threading
 import time
 from pathlib import Path
 
+from .ai import AIError
 from .cleaning import folder_name, normalize
 from .jellyfin import VIDEO_EXT
 from .matcher import confident_match, search_candidates
@@ -231,7 +232,7 @@ class TidyService:
 
     def _run(self, root, apply):
         try:
-            plan, organized = self._make_plan(root)
+            plan, organized = self._make_plan(root, allow_ai=not apply)
             with self.lock:
                 self.plan = plan
                 self.job.update(status="ready", message="Preview ready", organized=organized, done=self.job["total"],
@@ -284,7 +285,26 @@ class TidyService:
             out[base] = m["tmdb_id"]
         return out
 
-    def _identify(self, video, tmdb, jf):
+    def _identify(self, video, tmdb, jf, allow_ai=False):
+        """As _match, with the AI helper as a last resort. Its suggestion must still be one sure TMDB match, and
+        it is only asked when a person will see the preview before anything moves."""
+        found = self._match(video, tmdb, jf)
+        if len(found) == 4 or not allow_ai or not self.app.ai.enabled():
+            return found
+        try:
+            title, year = self.app.ai.guess_title(video.name)
+            if not title:
+                return found
+            hit = confident_match(self._retry(search_candidates, tmdb, title + (" (%s)" % year if year else ""), "movie"))
+        except (AIError, SourceError) as exc:
+            log.info("tidy: AI helper: %s", exc)
+            return found
+        file_year = guess(video.stem)[1]
+        if not hit or (file_year and result_year(hit) and result_year(hit) != file_year):
+            return found
+        return hit["id"], result_title(hit), str(result_year(hit) or ""), "AI suggestion, check it"
+
+    def _match(self, video, tmdb, jf):
         """(tmdb_id, title, year, source) or (None, reason)."""
         title, year, tid = guess(video.stem)
         source = "file name"
@@ -308,7 +328,7 @@ class TidyService:
             return None, "The year in the file name (%s) does not match TMDB (%s)" % (year, result_year(hit))
         return hit["id"], result_title(hit), str(result_year(hit) or ""), source
 
-    def _make_plan(self, root):
+    def _make_plan(self, root, allow_ai=False):
         folders = scan(root)
         rootp = root.resolve()
         rename = bool(self.app.config.get("tidy_rename"))
@@ -330,7 +350,7 @@ class TidyService:
                     raise TidyError("Cancelled")
                 self.job.update(done=n - 1, message=video.name)
             try:
-                ident[video] = self._identify(video, tmdb, jf)
+                ident[video] = self._identify(video, tmdb, jf, allow_ai)
             except RateLimited:
                 ident[video] = (None, "TMDB is rate limiting; run the preview again")
             except SourceError as exc:

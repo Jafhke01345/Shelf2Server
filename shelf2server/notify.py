@@ -7,7 +7,8 @@ import urllib.parse
 log = logging.getLogger("shelf2server.notify")
 EVENTS = {"rip_done": "A disc finished and is in your library", "rip_failed": "A rip or conversion failed",
           "review": "A scanned disc needs a decision in Review", "backup_failed": "An off-site backup failed",
-          "insert": "A disc was inserted"}
+          "insert": "A disc was inserted",
+          "health": "Something needs attention (disk space, folders, Jellyfin)"}
 
 
 def payload_for(url, title, message):

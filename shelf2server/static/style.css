@@ -242,3 +242,5 @@ h3{font-size:15px;margin:16px 0 6px}
 .settings-nav button.on{background:var(--nav-on-bg);color:var(--nav-on-tx);border-color:var(--ac);box-shadow:var(--glow)}
 .settings-title{margin:0 0 12px}
 @media(max-width:720px){.settings-dash{grid-template-columns:minmax(0,1fr);gap:12px}.settings-nav{flex-direction:row;overflow-x:auto;position:static;padding-bottom:4px}.settings-nav button{width:auto;white-space:nowrap;flex:none}}
+.asklist{columns:2;margin:6px 0}
+@media(max-width:720px){.asklist{columns:1}}

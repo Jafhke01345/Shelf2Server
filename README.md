@@ -170,6 +170,23 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 - Undo: every run saves an undo file in `data/tidy` (the newest 20 are kept) and the Library shows an Undo button. Files that changed since are left where they are.
 - Afterwards run a library scan in Jellyfin so it sees the new folders. Jellyfin may treat moved files as new items, so watched marks could need checking.
 
+## AI helpers (optional)
+
+Off by default. Install [Ollama](https://ollama.com), run `ollama pull qwen3.5:4b`, then turn the helpers on in **Settings, AI helpers**. Any OpenAI-compatible server works.
+
+- Suggests titles for file names that folder cleanup cannot match. The suggestion must also be a sure TMDB match, shows as "AI suggestion" in the preview, and is never used when the preview is off.
+- Reads the title from a photo of the box (Review page).
+- Explains a failed rip, conversion or upscale.
+- Answers "80s horror I have not ripped yet" in the Library.
+
+With Ollama on this computer nothing leaves it. With an online service, file names, photos, searches and error logs are sent there. The model is unloaded before an AI upscale.
+
+## Queue, stations and health
+
+- **Queue all** on the Rip tab converts waiting movies one after another, and the queue survives a restart.
+- **Settings, Ripping stations** lets several optical drives work at once (one job per drive). Conversions still run one at a time.
+- The Dashboard's **Health** card reports missing or read-only folders, low disk space and Jellyfin problems, and notifies you once for each new one.
+
 ## Backups and moving to another computer
 
 - A backup is made every day and after every 25 changes; the newest 14 are kept in `data/backups`. Change this in `config.json` (`backup_keep`, `backup_every_changes`).

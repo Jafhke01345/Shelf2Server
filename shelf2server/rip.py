@@ -8,6 +8,7 @@ Jellyfin movies folder, under the folder name the catalog already uses.
 """
 import csv
 import glob
+import json
 import logging
 import os
 import re
@@ -312,7 +313,8 @@ def _capture(cmd, timeout):
 
 # ---------------------------------------------------------------- the service
 class RipService:
-    """One job at a time: rip a disc with MakeMKV, convert with HandBrake, file it into the library.
+    """Rip a disc with MakeMKV, convert with HandBrake, file it into the library. One job at a time unless
+    `rip_stations` allows one per drive; conversions still take turns. Conversions can be queued.
     The ripped MKV is always kept on disk (in <staging>/pending) until the final file is in place, so a
     failed or cancelled conversion never costs you the rip."""
 
@@ -321,10 +323,14 @@ class RipService:
         self.lock = threading.Lock()
         self.job = None
         self.history = []
-        self._proc = None
-        self._cancel = False
+        self._jobs = {}                 # running jobs by id (self.job is the newest one)
+        self._procs, self._stages = {}, {}
+        self._cancelled = set()         # job ids, so a late Cancel can never stop another job
         self._counter = 0
-        self._stage_dir = None
+        self._encode = threading.Lock()
+        self._finishing = 0             # jobs between ending and handing their station to the queue
+        self._queue = self._load_queue()
+        self.queue_note = ""
 
     def clean_leftovers(self):
         """Leftovers from a crash or restart, in our own default staging folder only (never pending/originals).
@@ -407,11 +413,27 @@ class RipService:
         return Path(configured) if configured else self._staging_root() / "originals"
 
     # -- job control ---------------------------------------------------------------------
-    def status(self):
+    def active_jobs(self):
         with self.lock:
-            job = dict(self.job) if self.job else None
-            history = [dict(j) for j in self.history[-8:]][::-1]
-        return {"tools": self.tools_public(), "job": job, "history": history, "waiting": self.waiting(),
+            return [dict(j) for j in self._jobs.values() if j["status"] in ACTIVE]
+
+    def stations(self):
+        try:
+            return max(1, min(int(self.app.config.get("rip_stations") or 1), 8))
+        except (TypeError, ValueError):
+            return 1
+
+    def status(self):
+        jobs = self.active_jobs()
+        with self.lock:
+            job = jobs[-1] if jobs else (dict(self.job) if self.job else None)
+            history = [{k: v for k, v in j.items() if k != "log_tail"} for j in self.history[-8:]][::-1]
+            queue = [dict(q) for q in self._queue]
+        for q in queue:
+            d = self.app.db.get_disc(q["disc_id"])
+            q["title"] = d["title"] if d else "Removed movie"
+        return {"tools": self.tools_public(), "job": job, "jobs": jobs, "stations": self.stations(), "queue": queue,
+                "queue_note": self.queue_note, "history": history, "waiting": self.waiting(),
                 "defaults": {"remux_only": self.app.config.get("rip_remux_only"),
                              "preset": self.app.config.get("rip_preset"),
                              "drive": self.app.config.get("rip_drive"),
@@ -452,16 +474,89 @@ class RipService:
 
     def _new_job(self, mode, disc, **kw):
         with self.lock:
-            if self.job and self.job["status"] in ACTIVE:
+            active = [j for j in self._jobs.values() if j["status"] in ACTIVE]
+            if len(active) >= self.stations():
                 raise RipError("A job is already running. Cancel it or wait for it to finish.")
+            if any(j["disc_id"] == disc["id"] for j in active):
+                raise RipError("%s is already being worked on" % disc["title"])
+            if mode == "rip" and any(j["mode"] == "rip" and j["drive"] == kw.get("drive") for j in active):
+                raise RipError("A job is already running on that drive")
             self._counter += 1
-            self._cancel = False
             self.job = dict({"id": self._counter, "mode": mode, "status": "starting", "stage": "Starting", "percent": 0.0,
                              "message": "", "disc_id": disc["id"], "disc_title": disc["title"], "drive": 0,
                              "title_id": None, "remux": False, "preset": "", "custom_args": "", "keep_original": False, "ripped": False,
-                             "started_at": time.time(), "finished_at": None, "output": "", "error": "", "subs": "", "subs_note": "",
+                             "started_at": time.time(), "finished_at": None, "output": "", "error": "", "log_tail": "", "subs": "", "subs_note": "",
                              "started_by": self.app.current_username()}, **kw)
+            self._jobs[self._counter] = self.job
             return self.job
+
+    # -- the conversion queue -----------------------------------------------------
+    def _queue_file(self):
+        return Path(self.app.data_dir) / "convert-queue.json"
+
+    def _load_queue(self):
+        try:
+            data = json.loads(self._queue_file().read_text(encoding="utf-8"))
+            return [q for q in data if isinstance(q, dict) and isinstance(q.get("disc_id"), int)]
+        except (OSError, ValueError, TypeError):
+            return []
+
+    def _save_queue(self):
+        """Call with self.lock held."""
+        try:
+            tmp = self._queue_file().with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._queue), encoding="utf-8")
+            os.replace(str(tmp), str(self._queue_file()))
+        except OSError as exc:
+            log.warning("could not save the conversion queue: %s", exc)
+
+    def enqueue(self, disc_ids=None, preset=None, keep_original=False, custom_args=None, remux=False):
+        """Queue conversions (all waiting movies when no ids are given) and start as many as there is room for."""
+        ready = [d["id"] for d in self.waiting() if d["file_exists"]]
+        ids = ready if disc_ids is None else [i for i in disc_ids if i in ready]
+        if not ids:
+            raise RipError("There is nothing waiting to convert")
+        custom = None if remux else (custom_args or None)
+        for i in ids:       # bad settings are reported now, not hours later
+            self._common_checks(self.app.db.get_disc(i), bool(remux), preset, custom)
+        running = {j["disc_id"] for j in self.active_jobs()}
+        with self.lock:
+            have = {q["disc_id"] for q in self._queue} | running
+            self._queue += [{"disc_id": i, "preset": preset, "keep_original": bool(keep_original), "custom_args": custom, "remux": bool(remux)}
+                            for i in ids if i not in have]
+            self.queue_note = ""
+            self._save_queue()
+        self.pump()
+        return self.status()
+
+    def dequeue(self, disc_id=None):
+        with self.lock:
+            self._queue = [] if disc_id is None else [q for q in self._queue if q["disc_id"] != disc_id]
+            self._save_queue()
+        return self.status()
+
+    def pump(self):
+        """Start queued conversions while a station is free."""
+        while not self.app.stopping.is_set():
+            tidy = getattr(self.app, "tidy", None)
+            if len(self.active_jobs()) >= self.stations() or (tidy and tidy.active()):
+                return
+            with self.lock:
+                if not self._queue:
+                    return
+                item = self._queue.pop(0)
+                self._save_queue()
+            try:
+                self.convert(item["disc_id"], item.get("preset"), item.get("keep_original"), item.get("custom_args"), item.get("remux"))
+            except (RipError, ExportError) as exc:
+                if len(self.active_jobs()) >= self.stations():      # someone else took the station first: keep it queued
+                    with self.lock:
+                        self._queue.insert(0, item)
+                        self._save_queue()
+                    return
+                d = self.app.db.get_disc(item["disc_id"])
+                self.queue_note = "Skipped %s: %s" % (d["title"] if d else "a movie", exc)
+                log.warning(self.queue_note)
 
     def start(self, disc_id, drive=None, title=None, remux=None, preset=None, keep_original=False, custom_args=None):
         cfg = self.app.config
@@ -516,26 +611,28 @@ class RipService:
         threading.Thread(target=self._run, args=(job, disc, None, base), daemon=True, name="convert").start()
         return dict(job)
 
-    def cancel(self):
+    def cancel(self, job_id=None):
+        """Stop one job, or all of them when no id is given."""
         with self.lock:
-            if not self.job or self.job["status"] not in ACTIVE:
-                return False
-            self._cancel = self.job["id"]
-            if self.job["status"] == "subtitles":
-                self.app.subs.cancel(self.job["disc_id"])       # only this movie, never an unrelated batch
-            if self._proc:
-                try:
-                    self._proc.terminate()
-                except OSError:
-                    pass
-        return True
+            targets = [j for j in self._jobs.values() if j["status"] in ACTIVE and job_id in (None, j["id"])]
+            for job in targets:
+                self._cancelled.add(job["id"])
+                if job["status"] == "subtitles":
+                    self.app.subs.cancel(job["disc_id"])       # only this movie, never an unrelated batch
+                proc = self._procs.get(job["id"])
+                if proc:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+        return bool(targets)
 
     def wait(self, timeout=60):
-        """Block until the current job is over (used by tests)."""
+        """Block until every job is over (used by tests)."""
         end = time.time() + timeout
         while time.time() < end:
             with self.lock:
-                if not self.job or (self.job["status"] not in ACTIVE and self.job["finished_at"]):
+                if not self.job or (not self._jobs and not self._queue and not self._finishing):
                     return dict(self.job) if self.job else None
             time.sleep(0.02)
         raise RipError("timed out waiting for the job")
@@ -545,9 +642,8 @@ class RipService:
         with self.lock:
             job.update(kw)
 
-    def _check_cancel(self):
-        # The flag names the job it was meant for, so a late Cancel can never stop the next job.
-        if self._cancel and self.job and self._cancel == self.job["id"]:
+    def _check_cancel(self, job):
+        if job["id"] in self._cancelled:
             raise _Cancelled()
 
     def _run(self, job, disc, mk, base):
@@ -568,12 +664,24 @@ class RipService:
             msg = self._kept_note(job, "Unexpected error (see the log).")
             self._set(job, status="failed", stage="Failed", error=msg, message=msg)
         finally:
-            self._cleanup()
+            self._cleanup(job)
             with self.lock:     # one step, so wait() never sees a finished job that is missing from history
                 job["finished_at"] = time.time()
                 self.history.append(dict(job))
                 self.history = self.history[-20:]
             self.app.record_job("rip", dict(job))
+            with self.lock:
+                self._finishing += 1
+                self._jobs.pop(job["id"], None)
+                self._cancelled.discard(job["id"])
+            try:
+                self.pump()
+            except Exception:
+                if not self.app.stopping.is_set():
+                    log.exception("could not start the next queued conversion")
+            finally:
+                with self.lock:
+                    self._finishing -= 1
 
     @staticmethod
     def _kept_note(job, msg):
@@ -581,15 +689,15 @@ class RipService:
             return msg + " The ripped movie is kept safe and is waiting for conversion; use Convert now when ready."
         return msg
 
-    def _cleanup(self):
-        d, self._stage_dir = self._stage_dir, None
+    def _cleanup(self, job):
+        d = self._stages.pop(job["id"], None)
         if d:
             shutil.rmtree(d, ignore_errors=True)
 
     def _stage(self, job):
         stage = self._staging_root() / ("job-%d" % job["id"])
         stage.mkdir(parents=True, exist_ok=True)
-        self._stage_dir = stage
+        self._stages[job["id"]] = stage
         return stage
 
     def _work(self, job, disc, mk, base):
@@ -620,7 +728,7 @@ class RipService:
             raise RipError("Title %s is not on this disc" % wanted)
         self._set(job, title_id=chosen["id"], message="Title %d, %s (%s)" % (
             chosen["id"], chosen["duration"], chosen["size_text"] or "size unknown"))
-        self._check_cancel()
+        self._check_cancel(job)
 
         stage = self._stage(job)
         need = int(chosen["size"] * (1.1 if job["remux"] else 2.0))
@@ -667,9 +775,22 @@ class RipService:
     def _finish(self, job, disc, base, pend, weight):
         out_src, ext = pend, ".mkv"
         if not job["remux"]:
-            self._check_cancel()
+            if not self._encode.acquire(blocking=False):      # one HandBrake at a time, however many drives are ripping
+                self._set(job, status="encoding", stage="Waiting for the other conversion", percent=weight)
+                while not self._encode.acquire(timeout=0.2):
+                    self._check_cancel(job)
+        try:
+            if not job["remux"]:
+                out_src, ext = self._encode_file(job, pend, weight)
+        finally:
+            if not job["remux"]:
+                self._encode.release()
+        self._add_to_library(job, disc, base, pend, out_src, ext)
+
+    def _encode_file(self, job, pend, weight):
+            self._check_cancel(job)
             hb = self.tools()["handbrake"]
-            stage = self._stage_dir
+            stage = self._stages[job["id"]]
             if job["custom_args"]:
                 extra, ext = parse_custom_args(job["custom_args"])
             else:
@@ -690,9 +811,10 @@ class RipService:
             rc, tail = self._exec(job, [hb, "-i", str(pend), "-o", str(out)] + extra, on_hb)
             if rc != 0 or not out.exists() or out.stat().st_size == 0:
                 raise RipError("HandBrake failed: %s." % ((tail[-1] if tail else "no output")[:300]))
-            out_src = out
+            return out, ext
 
-        self._check_cancel()
+    def _add_to_library(self, job, disc, base, pend, out_src, ext):
+        self._check_cancel(job)
         self._set(job, status="moving", stage="Adding to Jellyfin folder", message="Copying into place")
         res = self.app.export_one(disc)          # folder + movie.nfo + poster.jpg, never overwrites
         dest_dir = Path(res["path"])
@@ -717,9 +839,9 @@ class RipService:
                 self._set(job, original=str(target))
             else:
                 pend.unlink()
-        if self._cancel != job["id"] and self.app.config.get("subs_auto") and self.app.subs.available():
+        if job["id"] not in self._cancelled and self.app.config.get("subs_auto") and self.app.subs.available():
             self._set(job, status="subtitles", stage="Extracting English subtitles", message="Looking for an English subtitle track", percent=100.0)
-            state, note = self.app.subs.run_for_disc(disc["id"], str(final), stop=lambda: self._cancel == job["id"])
+            state, note = self.app.subs.run_for_disc(disc["id"], str(final), stop=lambda: job["id"] in self._cancelled)
             self._set(job, subs=state, subs_note=note)
 
     def _exec(self, job, cmd, on_line):
@@ -728,8 +850,8 @@ class RipService:
         except OSError as exc:
             raise RipError("Could not run %s (%s)" % (os.path.basename(cmd[0]), exc.strerror or exc))
         with self.lock:
-            self._proc = proc
-        if self._cancel and self.job and self._cancel == self.job["id"]:
+            self._procs[job["id"]] = proc
+        if job["id"] in self._cancelled:
             proc.terminate()
         tail = deque(maxlen=12)
         try:
@@ -744,8 +866,9 @@ class RipService:
                 proc.kill()
                 rc = proc.wait()
             with self.lock:
-                self._proc = None
-        self._check_cancel()
+                self._procs.pop(job["id"], None)
+                job["log_tail"] = "\n".join(tail)[-3000:]
+        self._check_cancel(job)
         return rc, list(tail)
 
 

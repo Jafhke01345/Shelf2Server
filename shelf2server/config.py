@@ -39,6 +39,12 @@ DEFAULTS = {
     "subs_auto": True,          # pull the English .en.srt out right after a movie is converted
     "tidy_preview": True,        # folder cleanup shows a preview and waits for Apply
     "tidy_rename": True,         # folder cleanup renames files to "Title (Year)", like a disc rip
+    "rip_stations": 1,          # how many jobs may run at once (one rip per drive)
+    "health_min_free_gb": 20,   # warn when a library or staging folder has less free space (0 = off)
+    "ai_enabled": False,        # optional AI helpers (Ollama or any OpenAI-compatible server)
+    "ai_url": "http://localhost:11434/v1",
+    "ai_model": "qwen3.5:4b",
+    "ai_api_key": "",
     "ui_mode": "",              # "simple" or "advanced"; blank = choose on first start
     "setup_done": False,        # the first-run setup guide has been closed
     "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH
@@ -75,17 +81,17 @@ DEFAULTS = {
     "backup_s3_sse": False,     # ask the store to encrypt at rest (x-amz-server-side-encryption: AES256)
     # Notifications (ntfy, Discord, Slack, Gotify, or any webhook that takes JSON)
     "notify_url": "",
-    "notify_events": "rip_done,rip_failed,review,backup_failed",
+    "notify_events": "rip_done,rip_failed,review,backup_failed,health",
 }
 SECRETS = {"tmdb_api_key", "upcitemdb_key", "jellyfin_api_key", "compsniper_key", "ebay_app_id", "ebay_cert_id",
-           "oidc_client_secret", "backup_s3_access_key", "backup_s3_secret_key", "notify_url"}
+           "oidc_client_secret", "backup_s3_access_key", "backup_s3_secret_key", "notify_url", "ai_api_key"}
 # Settings that name a program the server runs, or a folder it writes into. Changing them is an admin action that
 # needs a recent sign-in, and UPC_LOCK_PATHS=1 makes them read-only (set them through environment variables instead).
 TOOL_KEYS = {"makemkvcon_path": ("makemkvcon",), "handbrake_path": ("handbrakecli",), "mkvmerge_path": ("mkvmerge",),
              "mkvextract_path": ("mkvextract",), "vobsub2srt_path": ("vobsub2srt",), "ccextractor_path": ("ccextractor",),
              "ffmpeg_path": ("ffmpeg",)}
 DIR_KEYS = {"movies_dir", "tv_dir", "rip_staging_dir", "rip_originals_dir"}
-SENSITIVE = set(TOOL_KEYS) | DIR_KEYS | {"jellyfin_url", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url",
+SENSITIVE = set(TOOL_KEYS) | DIR_KEYS | {"ai_url", "ai_api_key", "jellyfin_url", "oidc_issuer", "oidc_client_id", "oidc_client_secret", "oidc_redirect_url",
                                          "oidc_role_map", "oidc_default_role", "oidc_groups_claim",
                                          "backup_s3_endpoint", "backup_s3_bucket", "backup_s3_access_key", "backup_s3_secret_key"}
 SYSTEM_DIRS = ["/etc", "/bin", "/sbin", "/boot", "/proc", "/sys", "/dev", "/lib", "/lib32", "/lib64", "/usr/bin", "/usr/sbin",

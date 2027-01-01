@@ -101,7 +101,8 @@ class AutoRip:
 
     # -- choosing the movie -------------------------------------------------------
     def _ready(self, d):
-        return d and d["kind"] == "movie" and not d["ripped_at"] and not d["converted_at"]
+        busy = {j["disc_id"] for j in self.app.rip.active_jobs()}     # never give one movie to two drives
+        return d and d["kind"] == "movie" and not d["ripped_at"] and not d["converted_at"] and d["id"] not in busy
 
     def _next_id(self, peek=False):
         """The queue head; otherwise the most recently scanned movie (within the window) that is not ripped yet."""
@@ -113,8 +114,8 @@ class AutoRip:
                 self.queue.remove(i)
         cutoff = (datetime.now(timezone.utc) - timedelta(minutes=self.app.config.get("autorip_window_minutes"))).strftime("%Y-%m-%dT%H:%M:%SZ")
         row = db._one("SELECT id FROM discs WHERE kind='movie' AND origin!='jellyfin' AND ripped_at IS NULL AND converted_at IS NULL AND created_at >= ? "
-                      "ORDER BY created_at DESC, id DESC LIMIT 1", (cutoff,))
-        return row["id"] if row else None
+                      "ORDER BY created_at DESC, id DESC", (cutoff,))
+        return row["id"] if row and self._ready(db.get_disc(row["id"])) else None
 
     # -- the loop -------------------------------------------------------------------
     def _kick(self):
@@ -127,8 +128,8 @@ class AutoRip:
                 self._start(nxt, w["drive"], w.get("disc_name", ""))
 
     def _busy(self):
-        st = self.app.rip.status().get("job")
-        return bool(st and st.get("status") in ("starting", "scanning", "ripping", "encoding", "moving", "subtitles"))
+        """No station free."""
+        return len(self.app.rip.active_jobs()) >= self.app.rip.stations()
 
     def poll_once(self):
         """One look at the drives. Returns what happened (for tests and the log)."""
@@ -163,7 +164,10 @@ class AutoRip:
                     self.handled.pop(idx)
             if self.waiting and self.waiting["drive"] not in present:
                 self.waiting = None
+        ripping = {j["drive"] for j in self.app.rip.active_jobs() if j["mode"] == "rip"}
         for idx, d in sorted(present.items()):
+            if idx in ripping:
+                continue
             name = d.get("disc") or "disc"
             with self.lock:
                 if self.handled.get(idx) == name:

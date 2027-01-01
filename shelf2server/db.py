@@ -483,6 +483,11 @@ class Database:
             params + [max(1, min(int(limit), 500)), max(0, int(offset))])
         return rows, total
 
+    def filter_discs(self, q="", flag=""):
+        """Every disc matching a text search and a status flag, by title."""
+        clause, params = self._where(q, "", flag)
+        return self._all("SELECT * FROM discs" + clause + " ORDER BY title COLLATE NOCASE", params)
+
     def all_discs(self):
         return self._all("SELECT * FROM discs ORDER BY title COLLATE NOCASE, id")
 

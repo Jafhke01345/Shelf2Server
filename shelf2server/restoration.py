@@ -291,6 +291,8 @@ class RestorationService:
         if not tools["ffmpeg"] or not tools["ffprobe"]:
             raise RestorationError("FFmpeg and ffprobe are required for restoration")
         spec = PROFILES[profile]
+        if spec["model"] and getattr(self.app, "ai", None):
+            self.app.ai.unload()                    # give the upscale the whole graphics card
         if spec["model"] and not tools["video2x"]:
             raise RestorationError("Video2X is not installed; install it or choose Conservative")
         try:

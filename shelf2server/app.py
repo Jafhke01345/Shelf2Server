@@ -26,6 +26,8 @@ from .audio import AudioService
 from .autorip import AutoRip
 from .subs import SubsService
 from .tidy import TidyService
+from .ai import AIService
+from .health import HealthService
 from .prices import PriceService
 from .sources import RateLimiter, SourceError, Tmdb, UpcItemDb, default_fetch
 
@@ -81,6 +83,8 @@ class App:
         self.tidy = TidyService(self)
         self.prices = PriceService(self)
         self.autorip = AutoRip(self)
+        self.ai = AIService(self)
+        self.health = HealthService(self)
         self._refresh_timer = None
         self._refresh_lock = threading.Lock()
         if self.config.get("ui_mode") not in ("simple", "advanced"):
@@ -93,6 +97,7 @@ class App:
             self.backups.start()
             self.autorip.start()
             threading.Thread(target=self._watch_jellyfin, name="jellyfin-watch", daemon=True).start()
+            threading.Thread(target=self.health.loop, name="health", daemon=True).start()
 
     def current_username(self):
         u = getattr(self.ctx, "user", None)
@@ -135,8 +140,8 @@ class App:
 
     def live_state(self):
         """Small snapshot for the live event stream: job progress, queue sizes and library counts."""
-        def job_of(svc, keys):
-            lock, job = getattr(svc, "lock", None), getattr(svc, "job", None)
+        def job_of(svc, keys, job=None):
+            lock, job = getattr(svc, "lock", None), job or getattr(svc, "job", None)
             if not job:
                 return None
             if lock:
@@ -147,7 +152,8 @@ class App:
                                                      "started_at", "finished_at", "output", "error"))
         if restoration and restoration.get("started_at"):
             restoration["elapsed_seconds"] = max(0, int((restoration.get("finished_at") or time.time()) - restoration["started_at"]))
-        return {"rip": job_of(self.rip, ("id", "status", "stage", "percent", "message", "disc_id", "disc_title", "mode")),
+        running = self.rip.active_jobs()
+        return {"rip": job_of(self.rip, ("id", "status", "stage", "percent", "message", "disc_id", "disc_title", "mode"), running[-1] if running else None),
                 "restoration": restoration,
                 "subs": job_of(self.subs, ("status", "index", "total", "current")),
                 "audio": job_of(self.audio, ("status", "index", "total", "current")),

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Optional AI helpers (Ollama or any OpenAI-compatible server, off by default): file-name suggestions in folder cleanup, titles from box photos, failed-job explanations and plain-language Library search.
+- A conversion queue, optional multiple ripping stations and health alerts.
 - Settings is now a dashboard: pick a category on the left (across the top on phones) and only its settings are shown.
 - Tidy folders now renames videos and subtitles to `Title (Year)`, matching disc rips, cleans up messy one-movie folders, and picks up loose subtitles with the same title and year. The preview shows each rename. Turn it off in Settings to keep file names.
 - Upscaling: Browse and Choose folder open the desktop's own file window (KDE, GNOME, macOS, Windows).

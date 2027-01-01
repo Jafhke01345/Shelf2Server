@@ -477,6 +477,7 @@ async function viewRestoration() {
         progress,
         h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
         j.error ? h('p', { class: 'small msg bad' }, j.error) : null,
+        j.error ? explainButton({ kind: 'restoration' }) : null,
         j.output ? h('p', { class: 'small' }, j.output) : null,
         active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
   };
@@ -582,20 +583,33 @@ async function viewRip() {
         return h('tr', {}, h('td', {}, r), h('td', {}, '#' + t.id), h('td', {}, t.name), h('td', { class: 'small' }, t.duration), h('td', { class: 'small muted' }, t.size_text), h('td', { class: 'small muted' }, t.chapters + ' ch'), h('td', {}, t.id === info.main ? h('span', { class: 'chip ok' }, 'Longest') : null)); }))));
   });
   const encodeOpts = () => R.mode === 'custom' ? { custom_args: custom.value } : { preset: presetSel.value };
-  function renderJob(s) {
-    const j = s.job, active = j && RIP_ACTIVE.includes(j.status);
-    startBtn.disabled = !!active;
-    jobBox.replaceChildren(...(j ? [h('div', { class: 'row sp' }, h('b', {}, (j.mode === 'convert' ? 'Converting: ' : '') + j.disc_title), ripChip(j.status)),
+  const shown = {};       // keeps an explanation on screen while the page refreshes
+  function jobView(j) {
+    const active = RIP_ACTIVE.includes(j.status);
+    return h('div', {}, h('div', { class: 'row sp' }, h('b', {}, (j.mode === 'convert' ? 'Converting: ' : '') + j.disc_title), ripChip(j.status)),
       h('progress', { class: 'rip', max: 100, value: j.percent, 'aria-label': 'Progress' }),
-      h('div', { class: 'small muted' }, j.stage + ' · ' + Math.round(j.percent) + '%' + (j.message && j.status !== 'failed' ? ' · ' + j.message : '')),
+      h('div', { class: 'small muted' }, j.stage + ' · ' + Math.round(j.percent) + '%' + (j.mode === 'rip' ? ' · drive ' + j.drive : '') + (j.message && j.status !== 'failed' ? ' · ' + j.message : '')),
       j.title_reason ? h('div', { class: 'small ' + (j.title_sure ? 'muted' : 'msg bad') }, (j.title_sure ? 'Movie title: ' : 'Check this: ') + j.title_reason) : null,
       j.error ? h('p', { class: 'msg bad' }, j.error) : null,
+      j.error ? (shown[j.id] = shown[j.id] || explainButton({ kind: 'rip', job_id: j.id })) : null,
       j.output ? h('p', { class: 'msg ok mono small' }, j.output) : null,
       j.original ? h('p', { class: 'small muted mono' }, 'Original kept: ' + j.original) : null,
       j.subs ? h('p', { class: 'small ' + (j.subs === 'done' ? 'ok' : 'muted') }, 'Subtitles: ' + j.subs_note) : null,
-      active ? h('div', { class: 'row' }, h('button', { class: 'danger', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST' }); tick(); }) }, 'Cancel')) : null] : [h('p', { class: 'muted' }, 'Nothing has run yet. Pick a movie, insert its disc and press the button.')]));
+      active ? h('div', { class: 'row' }, h('button', { class: 'danger', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST', body: { job_id: j.id } }); tick(); }) }, 'Cancel')) : null);
+  }
+  const queueCall = guard(async body => { await api('/api/rip/queue', { method: 'POST', body }); R.wasActive = true; tick(); });
+  const convertOpts = () => Object.assign({ keep_original: keepOrig.checked }, R.mode === 'keep' ? { remux: true } : encodeOpts());
+  function renderJob(s) {
+    const running = s.jobs || [], full = running.length >= s.stations, active = full;
+    const jobs = running.length ? running : (s.job ? [s.job] : []);
+    startBtn.disabled = full;
+    jobBox.replaceChildren(...(jobs.length ? jobs.map(jobView) : [h('p', { class: 'muted' }, 'Nothing has run yet. Pick a movie, insert its disc and press the button.')]),
+      ...(s.queue.length ? [h('div', { class: 'row sp' }, h('b', {}, 'Queued (' + s.queue.length + ')'), h('button', { class: 'sm', onclick: () => queueCall({ clear: true }) }, 'Clear queue')),
+        h('ul', { class: 'small' }, s.queue.map(q => h('li', {}, q.title + ' ', h('button', { class: 'sm', onclick: () => queueCall({ remove: q.disc_id }) }, 'Remove'))))] : []),
+      ...(s.queue_note ? [h('p', { class: 'msg bad' }, s.queue_note)] : []));
     waitBox.replaceChildren(...(s.waiting.length ? [h('div', { class: 'card' }, h('h2', {}, 'Waiting for conversion'),
       h('p', { class: 'muted small' }, 'These movies are ripped and safe on disk. Convert uses the quality chosen above' + (R.mode === 'keep' ? ' (with Keep the MKV, it is filed as it is).' : '.')),
+      h('div', { class: 'row' }, h('button', { class: 'sm', disabled: !hasHb && R.mode !== 'keep', onclick: () => queueCall(Object.assign({ add: 'all' }, convertOpts())) }, 'Queue all')),
       h('table', {}, h('tbody', {}, s.waiting.map(w => h('tr', {}, h('td', {}, w.title + (w.year ? ' (' + w.year + ')' : '')),
         h('td', {}, h('span', { class: 'chip review' }, w.file_exists ? 'ripped' : 'file missing')),
         h('td', { class: 'acts' }, w.file_exists ? h('button', { class: 'sm primary', disabled: !!active || (!hasHb && R.mode !== 'keep'), onclick: guard(async () => {
@@ -607,7 +621,7 @@ async function viewRip() {
     clearTimeout(S.ripTimer);
     let s; try { s = await api('/api/rip'); } catch (e) { if (!$('#app').hidden) S.ripTimer = setTimeout(tick, 5000); return; }
     if (S.view !== 'rip') return;
-    const active = !!(s.job && RIP_ACTIVE.includes(s.job.status));
+    const active = !!(s.jobs.length || s.queue.length);
     if (R.wasActive && !active && s.job) { if (s.job.status === 'done') beep('ok'); else if (s.job.status === 'failed') beep('fail'); poll(); clearTitle(); }
     R.wasActive = active; renderJob(s);
     if (active) S.ripTimer = setTimeout(tick, 1000);
@@ -641,7 +655,7 @@ async function viewDashboard() {
   const systemCard = h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'System'), h('span', { class: 'chip neutral' }, 'HOST')), system, systemNote);
   $('#view').append(h('h2', {}, 'Dashboard'), h('div', { class: 'card' }, h('h2', {}, 'Disc pipeline'),
     h('p', { class: 'muted small' }, 'From scan to your Jellyfin folder. Click a number to see those movies in the Library. Movies imported from Jellyfin are not part of this count.'), tiles),
-    systemCard, h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard(),
+    ...[healthCard(), systemCard, h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard()].filter(Boolean),
     h('div', { class: 'card' }, h('h2', {}, 'Jellyfin'), jf),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { location.hash = '#scan'; } }, 'Scan discs'), S.rip.makemkv ? h('button', { onclick: () => { location.hash = '#rip'; } }, 'Rip a disc') : null, h('button', { onclick: () => { location.hash = '#library'; } }, 'Open Library')));
   const drawSystem = async () => {
@@ -769,6 +783,14 @@ function reviewCard(sc) {
     fill(d.results); if (!d.results.length) toast('No matches. Try fewer words.', 'bad');
   });
   const title = h('input', { class: 'grow', placeholder: 'Title' }), year = h('input', { placeholder: 'Year', size: 5 });
+  const photo = h('input', { type: 'file', accept: 'image/*', 'aria-label': 'Photo of the box' });
+  photo.onchange = guard(async () => {
+    if (!photo.files[0]) return;
+    toast('Reading the photo…');
+    const r = await api('/api/ai/box', { method: 'POST', body: { image: await shrinkPhoto(photo.files[0]) } });
+    q.value = r.title; title.value = r.title; year.value = r.year; photo.value = '';
+    await doSearch();
+  });
   return h('div', { class: 'card' },
     h('div', { class: 'row sp' }, h('div', {}, h('span', { class: 'chip ' + sc.status }, sc.status === 'failed' ? 'Failed' : 'Review'), ' ',
       h('span', { class: 'mono' }, sc.upc)), h('div', { class: 'row' },
@@ -779,7 +801,64 @@ function reviewCard(sc) {
     cands,
     h('div', { class: 'row' }, kindSel, q, h('button', { onclick: doSearch }, 'Search')),
     h('div', { class: 'row', style: null }, h('span', { class: 'muted small' }, 'Not on TMDB?'), title, year,
-      h('button', { onclick: () => confirm({ manual: { title: title.value, year: year.value } }) }, 'Save as typed')));
+      h('button', { onclick: () => confirm({ manual: { title: title.value, year: year.value } }) }, 'Save as typed')),
+    aiOn() ? h('div', { class: 'row' }, h('span', { class: 'muted small' }, 'Barcode no help? Photo of the box:'), photo) : null);
+}
+
+/* ---------- AI helpers and health ---------- */
+const aiOn = () => !!(S.config && S.config.ai_enabled);
+const allowed = role => roleAtLeast(role);
+// Phone photos are far bigger than a model needs: shrink before sending.
+const shrinkPhoto = (file, max = 1280) => new Promise((resolve, reject) => {
+  const url = URL.createObjectURL(file), img = new Image();
+  img.onload = () => {
+    const k = Math.min(1, max / Math.max(img.width, img.height)), c = document.createElement('canvas');
+    c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); URL.revokeObjectURL(url); resolve(c.toDataURL('image/jpeg', 0.85));
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('That file is not a photo this browser can open')); };
+  const reader = new FileReader();
+  reader.onload = () => { img.src = reader.result; };         // data: keeps to the page's content policy
+  reader.onerror = () => reject(new Error('Could not read that file'));
+  reader.readAsDataURL(file);
+});
+function explainButton(body) {
+  if (!aiOn() || !allowed('operator')) return null;
+  const out = h('p', { class: 'small', role: 'status' });
+  const b = h('button', { type: 'button', class: 'sm', onclick: guard(async () => {
+    b.disabled = true; out.textContent = 'Reading the log…';
+    try { out.textContent = (await api('/api/ai/explain', { method: 'POST', body })).explanation + ' (AI suggestion)'; }
+    catch (e) { out.textContent = e.message; }
+    b.disabled = false;
+  }) }, 'Explain with AI');
+  return h('div', {}, b, out);
+}
+function askBar() {
+  if (!aiOn()) return null;
+  const q = h('input', { class: 'grow', type: 'search', 'aria-label': 'Ask about your collection', placeholder: 'Ask: 80s horror I have not ripped yet' });
+  const out = h('div');
+  const go = guard(async e => {
+    e.preventDefault();
+    if (!q.value.trim()) return;
+    out.replaceChildren(h('p', { class: 'small muted' }, 'Thinking…'));
+    let r; try { r = await api('/api/ai/search', { method: 'POST', body: { query: q.value } }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
+    const f = r.filters, used = [f.text && 'text "' + f.text + '"', f.genre, (f.year_from || f.year_to) && (f.year_from || '…') + ' to ' + (f.year_to || '…'), f.status && f.status.replace(/_/g, ' ')].filter(Boolean);
+    out.replaceChildren(h('p', { class: 'small muted' }, r.total + ' found · searched for: ' + (used.join(', ') || 'everything')),
+      h('ul', { class: 'small asklist' }, r.discs.map(d => h('li', {}, h('a', { href: '#movie/' + d.id }, label(d))))));
+  });
+  return h('div', {}, h('form', { class: 'filterrow', onsubmit: go }, q, h('button', { type: 'submit' }, 'Ask')), out);
+}
+function healthCard() {
+  if (!allowed('operator')) return null;
+  const list = h('div'), card = h('div', { class: 'card' });
+  const draw = guard(async now => {
+    const r = await api('/api/alerts' + (now ? '?now=1' : ''));
+    list.replaceChildren(...(r.problems.length ? r.problems.map(p => h('p', {}, h('span', { class: 'chip ' + (p.level === 'bad' ? 'failed' : 'review') }, p.level === 'bad' ? 'Problem' : 'Warning'), ' ', p.message))
+      : [h('p', { class: 'muted' }, 'Everything looks fine.')]));
+  });
+  card.append(h('div', { class: 'row sp' }, h('h2', {}, 'Health'), h('button', { type: 'button', class: 'sm', onclick: () => draw(true) }, 'Check now')), list);
+  draw(false);
+  return card;
 }
 
 /* ---------- LIBRARY ---------- */
@@ -843,7 +922,7 @@ function viewLibrary() {
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
   if (!adv()) actions.querySelectorAll('[data-adv]').forEach(e => e.remove());
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, ...[askBar()].filter(Boolean), actions, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
@@ -1362,10 +1441,11 @@ async function viewSettings() {
       ['files', 'Folders and cleanup', [
         section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
         adv() ? tidyCard : null]],
-      ['ripping', 'Ripping and processing', [S.rip.makemkv ? extra.hands : null, ...(adv() ? [ripCard, subsSet, audioCard] : [])]],
+      ['ripping', 'Ripping and processing', [S.rip.makemkv ? extra.hands : null, S.rip.makemkv ? extra.station : null, ...(adv() ? [ripCard, subsSet, audioCard] : [])]],
       ['upscaling', 'Upscaling hardware', [hardwareCard]],
       ['prices', 'Prices', [adv() ? priceCard : null]],
-      ['notifications', 'Notifications', [extra.notify]],
+      ['notifications', 'Notifications and health', [extra.notify, extra.health]],
+      ['ai', 'AI helpers', [extra.ai]],
       ['backups', 'Backups', [
         h('div', { class: 'card' }, h('h2', {}, 'Backups'), h('p', { class: 'muted small' }, 'Your library is a single database file, backed up automatically every day and after every 25 changes. The newest 14 are kept.'), bk),
         extra.offsite]],
@@ -1567,12 +1647,22 @@ function newSettingsCards(c, save) {
   const [jr, jrL] = chk('jellyfin_auto_refresh', 'Tell Jellyfin to scan its library when a movie lands, so it shows up right away');
   const [st, stL] = chk('rip_strict_title', 'Stop and ask when it is not sure which title is the movie (instead of using the best guess)');
   const win = txt('autorip_window_minutes', '30', 'number');
+  const stations = txt('rip_stations', '1', 'number'), minFree = txt('health_min_free_gb', '20', 'number');
+  const station = card('Ripping stations and queue', 'With more than one optical drive, raise this so each drive can work at the same time. Conversions still run one at a time. Waiting movies can be queued from the Rip tab.',
+    [h('label', {}, 'Jobs at once (one per drive)'), stations], [stations]);
+  const health = card('Health alerts', 'The app checks its folders, free space and Jellyfin every few minutes, shows problems on the Dashboard and notifies you once when something new goes wrong.',
+    [h('label', {}, 'Warn when a folder has less than this many GB free (0 = off)'), minFree], [minFree]);
+  const [aiOnBox, aiL] = chk('ai_enabled', 'Turn on AI helpers');
+  const aiUrl = txt('ai_url', 'http://localhost:11434/v1'), aiModel = txt('ai_model', 'qwen3.5:4b'), aiKey = sec('ai_api_key', 'Only if your server needs one');
+  const ai = card('AI helpers', 'Optional and off by default. Suggests movie titles for messy file names (you approve them in the cleanup preview), reads titles from box photos in Review, explains failed jobs and answers questions about your Library. Runs on your own Ollama server (ollama pull qwen3.5:4b). If you point it at an online service, file names, photos, searches and error logs are sent there.',
+    [aiL, h('label', {}, 'Server address (OpenAI-compatible)'), aiUrl, h('label', {}, 'Model'), aiModel, h('label', {}, 'API key'), aiKey], [aiOnBox, aiUrl, aiModel, aiKey], 'ai');
+
   const hands = card('Hands-free ripping', 'The easiest way through a shelf: scan the box, put the disc in, take it out when the tray opens. The main movie is chosen by matching the TMDB runtime, which avoids the fake titles some discs carry.',
     [arL, ejL, jrL, stL, h('label', {}, 'A scan counts as \u201cthe disc in your hand\u201d for this many minutes'), win], [ar, ej, jr, st, win]);
 
-  const nu = sec('notify_url', 'https://ntfy.sh/my-shelf or a Discord/Slack webhook'), ne = txt('notify_events', 'rip_done,rip_failed,review,backup_failed,insert');
+  const nu = sec('notify_url', 'https://ntfy.sh/my-shelf or a Discord/Slack webhook'), ne = txt('notify_events', 'rip_done,rip_failed,review,backup_failed,insert,health');
   const notify = card('Notifications', 'Get a message on your phone when a disc is done (\u201cinsert the next one\u201d), needs review, or something fails. Works with ntfy, Discord, Slack, Gotify or any JSON webhook.',
-    [h('label', {}, 'Address'), nu, h('label', {}, 'Events (comma separated: rip_done, rip_failed, review, insert, backup_failed)'), ne], [nu, ne], 'notify');
+    [h('label', {}, 'Address'), nu, h('label', {}, 'Events (comma separated: rip_done, rip_failed, review, insert, backup_failed, health)'), ne], [nu, ne], 'notify');
 
   const se = txt('backup_s3_endpoint', 'https://s3.us-east-1.amazonaws.com'), sb = txt('backup_s3_bucket', 'my-bucket'), sr = txt('backup_s3_region', 'us-east-1'), sp = txt('backup_s3_prefix', 'shelf2server/');
   const sa = sec('backup_s3_access_key'), ss = sec('backup_s3_secret_key'); const [sse, sseL] = chk('backup_s3_sse', 'Ask the store to encrypt backups at rest');
@@ -1592,7 +1682,7 @@ function newSettingsCards(c, save) {
   const sec2 = card('Security and data retention', (c.paths_locked ? 'Program paths and folders are locked on this server (UPC_LOCK_PATHS). ' : '') + 'Changing program paths, folders, sign-in or backup targets asks for your password again if you signed in more than 15 minutes ago. Old entries are deleted once a day. 0 keeps everything.',
     [h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Sign out after this many idle hours'), idle), h('div', {}, h('label', {}, 'Keep the audit log (days)'), ak),
       h('div', {}, h('label', {}, 'Keep finished scans in the feed (days)'), sk), h('div', {}, h('label', {}, 'Keep job history (days)'), jk))], [idle, ak, sk, jk]);
-  return { hands, notify, offsite, sso, security: sec2 };
+  return { hands, notify, offsite, sso, security: sec2, station, health, ai };
 }
 
 boot().catch(e => toast(e.message, 'bad'));

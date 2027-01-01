@@ -37,6 +37,7 @@ from .restoration import RestorationError, VIDEO_TYPES
 from . import setup
 from .audio import AudioError
 from .tidy import TidyError
+from .ai import AIError
 from .subs import SubsError
 from .sources import SourceError
 
@@ -596,6 +597,8 @@ def test_config(h):
         elif target == "offsite":
             app.offsite.test()
             msg = "Uploaded a test file to the backup store."
+        elif target == "ai":
+            msg = app.ai.test()
         elif target == "notify":
             app.notifier.test()
             msg = "Sent a test notification."
@@ -605,7 +608,7 @@ def test_config(h):
         else:
             raise HttpError(400, "Unknown test")
         h.send_json({"ok": True, "message": msg})
-    except (SourceError, ExportError, OffsiteError, OidcError, ValueError) as exc:
+    except (SourceError, ExportError, OffsiteError, OidcError, AIError, ValueError) as exc:
         h.send_json({"ok": False, "message": str(exc)})
 
 
@@ -707,7 +710,73 @@ def jf_refresh(h):
 
 @route("POST", "/api/rip/cancel")
 def rip_cancel(h):
-    h.send_json({"cancelled": h.app.rip.cancel()})
+    job = h.json().get("job_id")
+    h.send_json({"cancelled": h.app.rip.cancel(None if job is None else _int(job, "job"))})
+
+
+@route("POST", "/api/rip/queue")
+def rip_queue(h):
+    b = h.json()
+    if b.get("clear"):
+        return h.send_json(h.app.rip.dequeue())
+    if b.get("remove") is not None:
+        return h.send_json(h.app.rip.dequeue(_int(b["remove"], "disc")))
+    ids = None if b.get("add") in (None, "all") else _intlist(b["add"])
+    h.send_json(_rip(h.app.rip.enqueue, ids, b.get("preset"), bool(b.get("keep_original")), b.get("custom_args"), bool(b.get("remux"))))
+
+
+# ---------------------------------------------------------------- health alerts and AI helpers
+@route("GET", "/api/alerts", role="operator")
+def alerts(h):
+    st = h.app.health.status()
+    h.send_json(h.app.health.check(notify=False) if st["checked_at"] is None or h.query.get("now") else st)
+
+
+def _ai(fn, *args):
+    try:
+        return fn(*args)
+    except AIError as exc:
+        raise HttpError(400, str(exc))
+    except SourceError as exc:
+        raise HttpError(502, str(exc))
+
+
+@route("POST", "/api/ai/box", role="scanner", audit=False)
+def ai_box(h):
+    title, year = _ai(h.app.ai.read_box, h.json().get("image"))
+    if not title:
+        raise HttpError(400, "Could not read a title in that photo. Try a sharper, straight-on shot.")
+    h.send_json({"title": title, "year": year})
+
+
+@route("POST", "/api/ai/explain", role="operator", audit=False)
+def ai_explain(h):
+    b = h.json()
+    if b.get("kind") == "restoration":
+        job = h.app.restoration.status().get("job")
+        text = job.get("error") if job else ""
+        what = "AI upscaling"
+    else:
+        want = _int(b.get("job_id"), "job")
+        job = next((dict(j) for j in list(h.app.rip.history) if j["id"] == want), None)
+        text = "%s\n%s" % (job.get("log_tail", ""), job.get("error", "")) if job and job.get("error") else ""
+        what = "%s, %s" % (job["mode"], job["stage"]) if job else ""
+    if not text:
+        raise HttpError(404, "There is no failed job to explain")
+    h.send_json({"explanation": _ai(h.app.ai.explain, what, text)})
+
+
+@route("POST", "/api/ai/search", role="viewer", audit=False)
+def ai_search(h):
+    query = str(h.json().get("query") or "").strip()
+    if not query:
+        raise HttpError(400, "Type what you are looking for")
+    f = _ai(h.app.ai.search_filters, query)
+    rows = h.app.db.filter_discs(f["text"], f["status"])
+    lo, hi = f["year_from"], f["year_to"]
+    rows = [r for r in rows if (not f["genre"] or f["genre"].lower() in (r["genres"] or "").lower())
+            and (not lo or (r["year"] or "") >= lo) and (not hi or "" < (r["year"] or "") <= hi)]
+    h.send_json({"filters": f, "total": len(rows), "discs": [h.app.public_disc(r) for r in rows[:100]]})
 
 
 # ---------------------------------------------------------------- subtitles (mkvmerge / mkvextract)
