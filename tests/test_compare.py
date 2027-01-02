@@ -2,7 +2,7 @@
 import unittest
 from pathlib import Path
 
-from shelf2server.compare import compare, folder_in, videos
+from shelf2server.compare import compare, videos
 from tests.helpers import AppCase
 from tests.test_web import ApiCase
 
@@ -40,21 +40,14 @@ class Compare(AppCase):
         self.assertEqual(names("missing"), ["Eragon"])
         self.assertEqual(names("unknown"), ["Grandpa"])
 
-    def test_folder_in_a_sentence(self):
-        root = Path(self.tmp, "My Films")
-        root.mkdir()
-        self.assertEqual(folder_in("check %s and compare to library" % root), str(root))
-        self.assertEqual(folder_in("80s horror and/or comedy"), "")
-
-
 class CompareApi(ApiCase):
     def test_endpoint(self):
         root = Path(self.tmp, "films")
         put(root, "Rango (2011).mkv")
-        status, data = self.c.call("POST", "/api/compare", {"query": "check %s please" % root})[:2]
-        self.assertEqual((status, data["videos"]), (200, 1))
-        self.assertEqual(self.c.call("POST", "/api/compare", {"folder": "/"})[0], 400)
         self.assertEqual(self.c.call("POST", "/api/compare", {})[0], 400)
+        self.c.call("PUT", "/api/config", {"movies_dir": str(root)})
+        status, data = self.c.call("POST", "/api/compare", {})[:2]
+        self.assertEqual((status, data["videos"]), (200, 1))
 
 
 if __name__ == "__main__":

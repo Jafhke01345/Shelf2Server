@@ -172,18 +172,22 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 
 ## Compare a folder with the Library
 
-**Library → Compare folder** reads your Movies folder and shows what is there but not marked done, what still needs ripping, what is marked done but missing, and files the Library does not know. With AI helpers on, you can also type it in the Ask box and name a folder: `check /mnt/films and compare it with my library` (folders outside the Movies folder need an admin). It never changes a file, and statuses change only when you press the button. TV is not checked.
+**Library → Compare folder** reads your Movies folder and shows what is there but not marked done, what still needs ripping, what is marked done but missing, and files the Library does not know. It never changes a file, and statuses change only when you press the button. TV is not checked.
 
 ## AI helpers (optional)
 
-Off by default. Install [Ollama](https://ollama.com), run `ollama pull qwen3.5:4b`, then turn the helpers on in **Settings, AI helpers**. Any OpenAI-compatible server works.
+Off by default. Run a model server such as [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com) with a small model (Qwen3.5 4B), then turn the helpers on in **Settings, AI helpers**. There is no chat box: the model is only asked small, fixed questions by the app.
 
-- Suggests titles for file names that folder cleanup cannot match. The suggestion must also be a sure TMDB match, shows as "AI suggestion" in the preview, and is never used when the preview is off.
-- Reads the title from a photo of the box (Review page).
-- Explains a failed rip, conversion or upscale.
-- Answers "80s horror I have not ripped yet" in the Library.
+**Runs by itself** (every 30 minutes by default, or **Run now** on the Dashboard):
 
-With Ollama on this computer nothing leaves it. With an online service, file names, photos, searches and error logs are sent there. The model is unloaded before an AI upscale.
+- Checks Jellyfin and marks movies that turned up there.
+- Marks movies already in the Movies folder as done, once each, so a stage you set back by hand stays. Files still changing are left for later.
+- Identifies files with unclear names from the file, folder, video title tag and running time.
+- If you also tick **tidy by itself**: moves and renames movie files into `Title (Year) [tmdbid-N]` folders. Only when the name carries the id or the running time matches TMDB (needs ffprobe). Movies inside sub-collections are left where they are. Every run can be undone.
+
+**When you ask:** reads a title from a photo of the box (Review), explains a failed job, and suggests titles in the cleanup preview.
+
+The instructions the model gets are in [`shelf2server/skill.md`](shelf2server/skill.md). Put your own `skill.md` in the data folder to replace it. With a server on this computer nothing leaves it. With an online service, file names, photos and error logs are sent there.
 
 ## Queue, stations and health
 

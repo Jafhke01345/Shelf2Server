@@ -655,7 +655,7 @@ async function viewDashboard() {
   const systemCard = h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'System'), h('span', { class: 'chip neutral' }, 'HOST')), system, systemNote);
   $('#view').append(h('h2', {}, 'Dashboard'), h('div', { class: 'card' }, h('h2', {}, 'Disc pipeline'),
     h('p', { class: 'muted small' }, 'From scan to your Jellyfin folder. Click a number to see those movies in the Library. Movies imported from Jellyfin are not part of this count.'), tiles),
-    ...[healthCard(), systemCard, h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard()].filter(Boolean),
+    ...[healthCard(), assistantCard(), systemCard, h('div', { class: 'card' }, h('h2', {}, 'Right now'), job), subsCard()].filter(Boolean),
     h('div', { class: 'card' }, h('h2', {}, 'Jellyfin'), jf),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: () => { location.hash = '#scan'; } }, 'Scan discs'), S.rip.makemkv ? h('button', { onclick: () => { location.hash = '#rip'; } }, 'Rip a disc') : null, h('button', { onclick: () => { location.hash = '#library'; } }, 'Open Library')));
   const drawSystem = async () => {
@@ -833,11 +833,9 @@ function explainButton(body) {
   }) }, 'Explain with AI');
   return h('div', {}, b, out);
 }
-// "Check /mnt/films against my library" is a look at the disk, not a Library search.
-const wantsCompare = q => /(^|\s)(\/|[a-z]:[\\/])\S/i.test(q) || (/\b(check|compare|scan|sync|match)\b/i.test(q) && /\b(folder|drive|disk|files)\b/i.test(q));
-async function compareInto(out, body, reload) {
+async function compareInto(out, reload) {
   out.replaceChildren(h('p', { class: 'small muted' }, 'Reading the folder\u2026'));
-  let r; try { r = await api('/api/compare', { method: 'POST', body }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
+  let r; try { r = await api('/api/compare', { method: 'POST', body: {} }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
   const name = d => d.title + (d.year ? ' (' + d.year + ')' : '');
   const group = (title, rows, line, open, extra) => rows.length ? h('details', { open: open ? '' : null }, h('summary', {}, title + ' (' + rows.length + ')'),
     h('ul', { class: 'small asklist' }, rows.map(x => h('li', {}, line(x)))), extra) : null;
@@ -845,7 +843,7 @@ async function compareInto(out, body, reload) {
   const mark = r.update.length ? h('button', { type: 'button', class: 'primary sm', onclick: guard(async () => {
     if (!await ask('Mark these ' + r.update.length + ' movies as ripped, converted and done? No files are changed.', 'Mark done')) return;
     const m = await api('/api/discs/bulk', { method: 'POST', body: { action: 'stage', stage: 'done', ids: r.update.map(d => d.id) } });
-    toast(m.moved + ' marked done. Press Check Jellyfin to confirm them there.', 'ok'); await compareInto(out, body, reload); reload();
+    toast(m.moved + ' marked done. Press Check Jellyfin to confirm them there.', 'ok'); await compareInto(out, reload); reload();
   }) }, 'Mark these ' + r.update.length + ' done') : null;
   out.replaceChildren(h('p', { class: 'small muted' }, r.videos + ' movie files in ' + r.folders.join(', ') + '. Nothing on disk was changed. TV is not checked.'),
     ...[group('On the drive, but not marked done', r.update, link, true, mark),
@@ -856,21 +854,23 @@ async function compareInto(out, body, reload) {
       group('On the drive, not in your Library', r.unknown, x => x.file),
       group('Already up to date', r.ok, link)].filter(Boolean));
 }
-function askBar(reload) {
-  if (!aiOn()) return null;
-  const q = h('input', { class: 'grow', type: 'search', 'aria-label': 'Ask about your collection', placeholder: 'Ask: 80s horror I have not ripped yet' });
-  const out = h('div');
-  const go = guard(async e => {
-    e.preventDefault();
-    if (!q.value.trim()) return;
-    if (wantsCompare(q.value) && allowed('operator')) { await compareInto(out, { query: q.value }, reload); return; }
-    out.replaceChildren(h('p', { class: 'small muted' }, 'Thinking…'));
-    let r; try { r = await api('/api/ai/search', { method: 'POST', body: { query: q.value } }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
-    const f = r.filters, used = [f.text && 'text "' + f.text + '"', f.genre, (f.year_from || f.year_to) && (f.year_from || '…') + ' to ' + (f.year_to || '…'), f.status && f.status.replace(/_/g, ' ')].filter(Boolean);
-    out.replaceChildren(h('p', { class: 'small muted' }, r.total + ' found · searched for: ' + (used.join(', ') || 'everything')),
-      h('ul', { class: 'small asklist' }, r.discs.map(d => h('li', {}, h('a', { href: '#movie/' + d.id }, label(d))))));
-  });
-  return h('div', {}, h('form', { class: 'filterrow', onsubmit: go }, q, h('button', { type: 'submit' }, 'Ask')), out);
+function assistantCard() {
+  if (!aiOn() || !allowed('operator')) return null;
+  const body = h('div'), card = h('div', { class: 'card' });
+  const when = t => t ? new Date(t * 1000).toLocaleString() : 'not yet';
+  const draw = async r => {
+    try { r = r || await api('/api/assistant'); } catch (e) { body.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
+    run.disabled = r.running || !r.enabled;
+    body.replaceChildren(h('p', { class: 'muted small' }, !r.enabled ? 'Off. Turn on automatic tasks in Settings, AI helpers.'
+      : (r.running ? 'Working\u2026' : 'Every ' + r.minutes + ' minutes. Last run: ' + when(r.last_run) + '.') + (r.tidy ? '' : ' Moving and renaming files is off.')),
+      ...r.runs.map(x => h('div', {}, h('p', { class: 'small muted' }, when(x.when)), h('ul', { class: 'small' }, x.lines.map(l => h('li', {}, l))))),
+      ...(r.left.length ? [h('details', {}, h('summary', {}, 'Left for you to check (' + r.left.length + ')'), h('ul', { class: 'small' }, r.left.map(x => h('li', {}, x.file + ': ' + x.reason))))] : []));
+    if (r.running) setTimeout(() => { if (card.isConnected) draw(); }, 2000);
+  };
+  const run = h('button', { type: 'button', class: 'sm', onclick: guard(async () => { await draw(await api('/api/assistant/run', { method: 'POST' })); }) }, 'Run now');
+  card.append(h('div', { class: 'row sp' }, h('h2', {}, 'Automatic tasks'), run), body);
+  draw();
+  return card;
 }
 function healthCard() {
   if (!allowed('operator')) return null;
@@ -929,7 +929,7 @@ function viewLibrary() {
   }) }, 'Tidy folders');
   actions.insertBefore(tidyBtn, actions.querySelector('a'));
   const cmpBox = h('div', { class: 'jfimport' });
-  if (allowed('operator')) actions.insertBefore(h('button', { 'data-adv': '1', title: 'Shows what is in your Movies folder against what the Library says. Changes nothing until you confirm.', onclick: guard(() => compareInto(cmpBox, {}, () => load())) }, 'Compare folder'), actions.querySelector('a'));
+  if (allowed('operator')) actions.insertBefore(h('button', { 'data-adv': '1', title: 'Shows what is in your Movies folder against what the Library says. Changes nothing until you confirm.', onclick: guard(() => compareInto(cmpBox, () => load())) }, 'Compare folder'), actions.querySelector('a'));
   const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' }), audioBox = h('div', { class: 'jfimport' });
   const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { 'data-adv': '1', title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
     if (!await ask('Add a normalized stereo audio track to every converted movie that does not have one yet? The video and original audio are kept as they are, but each movie file is rewritten, which takes several minutes per movie and needs free space beside it.', 'Normalize')) return;
@@ -948,7 +948,7 @@ function viewLibrary() {
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
   if (!adv()) actions.querySelectorAll('[data-adv]').forEach(e => e.remove());
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, ...[askBar(() => load())].filter(Boolean), actions, cmpBox, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, actions, cmpBox, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);
@@ -1679,9 +1679,12 @@ function newSettingsCards(c, save) {
   const health = card('Health alerts', 'The app checks its folders, free space and Jellyfin every few minutes, shows problems on the Dashboard and notifies you once when something new goes wrong.',
     [h('label', {}, 'Warn when a folder has less than this many GB free (0 = off)'), minFree], [minFree]);
   const [aiOnBox, aiL] = chk('ai_enabled', 'Turn on AI helpers');
+  const [autoT, autoTL] = chk('auto_tasks', 'Run tasks by itself: check Jellyfin and the Movies folder, and update the pipeline tiles');
+  const [autoY, autoYL] = chk('auto_tidy', 'Also tidy by itself: move and rename movie files it is sure about (can be undone)');
+  const autoM = txt('auto_minutes', '30', 'number');
   const aiUrl = txt('ai_url', 'http://localhost:11434/v1'), aiModel = txt('ai_model', 'qwen3.5:4b'), aiKey = sec('ai_api_key', 'Only if your server needs one');
-  const ai = card('AI helpers', 'Optional and off by default. Suggests movie titles for messy file names (you approve them in the cleanup preview), reads titles from box photos in Review, explains failed jobs and answers questions about your Library. Runs on your own Ollama server (ollama pull qwen3.5:4b). If you point it at an online service, file names, photos, searches and error logs are sent there.',
-    [aiL, h('label', {}, 'Server address (OpenAI-compatible)'), aiUrl, h('label', {}, 'Model'), aiModel, h('label', {}, 'API key'), aiKey], [aiOnBox, aiUrl, aiModel, aiKey], 'ai');
+  const ai = card('AI helpers', 'Optional and off by default. Suggests movie titles for messy file names (you approve them in the cleanup preview), keeps the pipeline tiles up to date by itself, reads titles from box photos in Review and explains failed jobs. There is no chat box. Runs on your own model server (llama.cpp or Ollama). If you point it at an online service, file names, photos and error logs are sent there.',
+    [aiL, autoTL, autoYL, h('label', {}, 'Minutes between runs (5 or more)'), autoM, h('label', {}, 'Server address (OpenAI-compatible)'), aiUrl, h('label', {}, 'Model'), aiModel, h('label', {}, 'API key'), aiKey], [aiOnBox, autoT, autoY, autoM, aiUrl, aiModel, aiKey], 'ai');
 
   const hands = card('Hands-free ripping', 'The easiest way through a shelf: scan the box, put the disc in, take it out when the tray opens. The main movie is chosen by matching the TMDB runtime, which avoids the fake titles some discs carry.',
     [arL, ejL, jrL, stL, h('label', {}, 'A scan counts as \u201cthe disc in your hand\u201d for this many minutes'), win], [ar, ej, jr, st, win]);

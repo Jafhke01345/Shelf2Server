@@ -40,10 +40,8 @@ class Helpers(AppCase):
 
     def test_answers_are_parsed_and_limited(self):
         model(self.app, self.web, '<think>{"title": "no"}</think> Sure: ```{"title": "Beetlejuice", "year": "1988"}```',
-              '{"text": "", "genre": "Horror", "year_from": "1980", "year_to": "soon", "status": "drop table"}', "no json here")
+              "no json here")
         self.assertEqual(self.app.ai.guess_title("bj.mkv"), ("Beetlejuice", "1988"))
-        f = self.app.ai.search_filters("80s horror")
-        self.assertEqual((f["genre"], f["year_from"], f["year_to"], f["status"]), ("Horror", "1980", "", ""))
         with self.assertRaises(AIError):
             self.app.ai.guess_title("x.mkv")
 
@@ -84,11 +82,9 @@ class TidyWithAI(AppCase):
 
 
 class Api(ApiCase):
-    def test_search_and_box(self):
+    def test_box_explain_and_alerts(self):
         self.app.scanner.run_once(self.app.scanner.submit("883929003556", "movie")["id"])
-        model(self.app, self.app.fetch, '{"genre": "Comedy", "year_from": "1980", "year_to": "1989"}', '{"title": "Beetlejuice", "year": ""}')
-        status, body = self.c.call("POST", "/api/ai/search", {"query": "80s comedies"})[:2]
-        self.assertEqual((status, body["total"]), (200, 1), body)
+        model(self.app, self.app.fetch, '{"title": "Beetlejuice", "year": ""}')
         status, body = self.c.call("POST", "/api/ai/box", {"image": "data:image/jpeg;base64,AAAA"})[:2]
         self.assertEqual((status, body["title"]), (200, "Beetlejuice"), body)
         self.assertEqual(self.c.call("POST", "/api/ai/explain", {"kind": "rip", "job_id": 99})[0], 404)

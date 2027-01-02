@@ -18,4 +18,4 @@ shelf2server = "shelf2server.__main__:main"
 include = ["shelf2server*"]
 
 [tool.setuptools.package-data]
-shelf2server = ["static/*"]
+shelf2server = ["static/*", "skill.md"]

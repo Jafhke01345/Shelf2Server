@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 
+from .assistant import AssistantService
 from . import __version__
 from .auth import Auth
 from .backup import BackupManager
@@ -85,6 +86,7 @@ class App:
         self.autorip = AutoRip(self)
         self.ai = AIService(self)
         self.health = HealthService(self)
+        self.assistant = AssistantService(self)
         self._refresh_timer = None
         self._refresh_lock = threading.Lock()
         if self.config.get("ui_mode") not in ("simple", "advanced"):
@@ -98,6 +100,7 @@ class App:
             self.autorip.start()
             threading.Thread(target=self._watch_jellyfin, name="jellyfin-watch", daemon=True).start()
             threading.Thread(target=self.health.loop, name="health", daemon=True).start()
+            threading.Thread(target=self.assistant.loop, name="assistant", daemon=True).start()
 
     def current_username(self):
         u = getattr(self.ctx, "user", None)

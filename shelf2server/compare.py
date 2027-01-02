@@ -1,6 +1,5 @@
 """Compare what is on disk with the Library. Read-only: it never touches a file or changes a status."""
 import difflib
-import os
 import re
 from pathlib import Path
 
@@ -9,18 +8,6 @@ from .tidy import _is_video, guess, normalize, scan
 EPISODE = re.compile(r"(?<![a-z0-9])s\d{1,2}[ ._-]?e\d{1,3}(?!\d)", re.I)
 SHOW_DIRS = {"shows", "tv", "tv shows", "series"}
 SEASON = re.compile(r"^(season|series)[ ._-]?\d+$", re.I)
-PATH_START = re.compile(r"(?:(?<=\s)|^|(?<=[\"']))(?:/|[A-Za-z]:[\\/])")
-
-
-def folder_in(text):
-    """The longest existing folder written in a sentence ("check /mnt/My Films and compare"), or ""."""
-    for m in PATH_START.finditer(text or ""):
-        words = text[m.start():].split(" ")
-        for n in range(len(words), 0, -1):
-            p = " ".join(words[:n]).rstrip(" \"'.,;:?!")
-            if os.path.isdir(p):
-                return p
-    return ""
 
 
 def videos(roots):
@@ -112,7 +99,9 @@ def compare(discs, entries):
             elif d["converted_at"]:
                 out["ok"].append(item)
             else:
-                out["update"].append(dict(item, file=found[d["id"]][0]["name"]))
+                sure = any((tid and tid == d["tmdb_id"]) or (year and str(d["year"]) == year)
+                           for e in found[d["id"]] for _, year, tid in e["guesses"])
+                out["update"].append(dict(item, file=found[d["id"]][0]["name"], sure=sure))
         elif d["id"] in guessed:
             continue
         elif d["pending_mkv"]:

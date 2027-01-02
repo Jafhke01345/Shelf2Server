@@ -45,6 +45,9 @@ DEFAULTS = {
     "ai_url": "http://localhost:11434/v1",
     "ai_model": "qwen3.5:4b",
     "ai_api_key": "",
+    "auto_tasks": True,         # with AI helpers on: check Jellyfin and the Movies folder and update the tiles by itself
+    "auto_tidy": False,         # ... and move/rename movie files it is sure about (off until you ask for it)
+    "auto_minutes": 30,
     "ui_mode": "",              # "simple" or "advanced"; blank = choose on first start
     "setup_done": False,        # the first-run setup guide has been closed
     "ffmpeg_path": "",          # empty = find ffmpeg (and ffprobe beside it) on the PATH

@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -194,7 +195,7 @@ class TidyService:
         if busy:
             raise TidyError("Wait for the %s job to finish first." % busy[0])
 
-    def start(self, apply=False):
+    def start(self, apply=False, auto=False):
         root = self._root()
         if apply:
             self._need_quiet()
@@ -207,7 +208,7 @@ class TidyService:
                         "organized": 0, "moved": 0, "files": 0, "auto_apply": bool(apply), "started_at": time.time(), "finished_at": None, "error": ""}
             self.plan = []
             self._cancel = False
-            self._thread = threading.Thread(target=self._run, args=(root, apply), name="tidy", daemon=True)
+            self._thread = threading.Thread(target=self._run, args=(root, apply, auto), name="tidy", daemon=True)
             self._thread.start()
         return self.status()
 
@@ -230,9 +231,9 @@ class TidyService:
         if t:
             t.join(timeout)
 
-    def _run(self, root, apply):
+    def _run(self, root, apply, auto=False):
         try:
-            plan, organized = self._make_plan(root, allow_ai=not apply)
+            plan, organized = self._make_plan(root, allow_ai=auto or not apply, auto=auto)
             with self.lock:
                 self.plan = plan
                 self.job.update(status="ready", message="Preview ready", organized=organized, done=self.job["total"],
@@ -285,24 +286,60 @@ class TidyService:
             out[base] = m["tmdb_id"]
         return out
 
-    def _identify(self, video, tmdb, jf, allow_ai=False):
-        """As _match, with the AI helper as a last resort. Its suggestion must still be one sure TMDB match, and
-        it is only asked when a person will see the preview before anything moves."""
+    def probe(self, video):
+        """(minutes, title tag) read from the video itself; (0, "") without ffprobe."""
+        ffprobe = self.app.audio.tools().get("ffprobe")
+        if not ffprobe:
+            return 0, ""
+        try:
+            out = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration:format_tags=title", "-of", "json", str(video)],
+                                 capture_output=True, timeout=60, check=True).stdout
+            fmt = json.loads(out).get("format") or {}
+            return round(float(fmt.get("duration") or 0) / 60), str((fmt.get("tags") or {}).get("title") or "")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return 0, ""
+
+    def _runtime_fits(self, tmdb, tmdb_id, minutes):
+        if not minutes:
+            return False
+        meta = self._retry(tmdb.details, tmdb_id, "movie")
+        want = int((str(meta.get("runtime") or "").split() or ["0"])[0])
+        return bool(want) and abs(want - minutes) <= max(5, want * 0.05)
+
+    def identify(self, video, tmdb):
+        """For the automatic tasks: a match that the running time confirms, or (None, reason)."""
+        try:
+            return self._identify(video, tmdb, self._jellyfin_ids(), allow_ai=True, verify=True)
+        except SourceError as exc:
+            return None, str(exc)
+
+    def _identify(self, video, tmdb, jf, allow_ai=False, verify=False):
+        """As _match, with the AI helper as a last resort. Its suggestion must still be one sure TMDB match. When
+        nobody will see a preview (`verify`), the video's running time must agree too, unless the name carries the id."""
         found = self._match(video, tmdb, jf)
-        if len(found) == 4 or not allow_ai or not self.app.ai.enabled():
+        minutes, tag = self.probe(video) if verify or (len(found) != 4 and allow_ai and self.app.ai.enabled()) else (0, "")
+        if len(found) == 4:
+            if not verify or found[3] == "id in the file name" or self._runtime_fits(tmdb, found[0], minutes):
+                return found
+            found = (None, "Could not confirm \"%s\" by its running time" % found[1])
+        if not allow_ai or not self.app.ai.enabled():
             return found
         try:
-            title, year = self.app.ai.guess_title(video.name)
+            folder = video.parent.name if len([p for p in video.parent.iterdir() if _is_video(p)]) == 1 else ""
+            title, year = self.app.ai.guess_title(video.name, folder, tag, minutes)
             if not title:
                 return found
             hit = confident_match(self._retry(search_candidates, tmdb, title + (" (%s)" % year if year else ""), "movie"))
-        except (AIError, SourceError) as exc:
+        except (AIError, SourceError, OSError) as exc:
             log.info("tidy: AI helper: %s", exc)
             return found
         file_year = guess(video.stem)[1]
         if not hit or (file_year and result_year(hit) and result_year(hit) != file_year):
             return found
-        return hit["id"], result_title(hit), str(result_year(hit) or ""), "AI suggestion, check it"
+        fits = self._runtime_fits(tmdb, hit["id"], minutes)
+        if verify and not fits:
+            return found
+        return hit["id"], result_title(hit), str(result_year(hit) or ""), "AI suggestion, " + ("running time matches" if fits else "check it")
 
     def _match(self, video, tmdb, jf):
         """(tmdb_id, title, year, source) or (None, reason)."""
@@ -328,7 +365,7 @@ class TidyService:
             return None, "The year in the file name (%s) does not match TMDB (%s)" % (year, result_year(hit))
         return hit["id"], result_title(hit), str(result_year(hit) or ""), source
 
-    def _make_plan(self, root, allow_ai=False):
+    def _make_plan(self, root, allow_ai=False, auto=False):
         folders = scan(root)
         rootp = root.resolve()
         rename = bool(self.app.config.get("tidy_rename"))
@@ -341,6 +378,8 @@ class TidyService:
                 organized += 1
             else:
                 units += [(v, files, False) for v in vids]
+        if auto:
+            units, organized = self._safe_units(rootp, units, organized)
         self._set(status="matching", total=len(units), message="Matching %d videos" % len(units))
         tmdb, jf = self.app.tmdb(), self._jellyfin_ids()
         ident, plan, per_dir = {}, [], {}
@@ -350,7 +389,7 @@ class TidyService:
                     raise TidyError("Cancelled")
                 self.job.update(done=n - 1, message=video.name)
             try:
-                ident[video] = self._identify(video, tmdb, jf, allow_ai)
+                ident[video] = self._identify(video, tmdb, jf, allow_ai, verify=auto)
             except RateLimited:
                 ident[video] = (None, "TMDB is rate limiting; run the preview again")
             except SourceError as exc:
@@ -380,6 +419,22 @@ class TidyService:
                 plan.append(item)
         plan.sort(key=lambda g: (g["status"] != "move", g["title"].lower()))
         return plan, organized
+
+    def _safe_units(self, rootp, units, organized):
+        """What may be moved with nobody watching: nothing still being copied, nothing already filed, and nothing
+        pulled out of a sub-collection such as `Kids/` into the top folder."""
+        keep = []
+        for video, files, loose in units:
+            parent = video.parent.resolve()
+            alone = len([p for p in files if _is_video(p)]) == 1
+            filed = alone and ID_TAG.search(parent.name) and video.stem.lower() == ID_TAG.sub("", parent.name).strip().lower()
+            if filed:
+                organized += 1
+            elif any(time.time() - p.stat().st_mtime < 600 for p in files if p.is_file()):
+                continue
+            elif parent == rootp or (alone and parent.parent == rootp):
+                keep.append((video, files, loose))
+        return keep, organized
 
     def _group_plan(self, root, g, rename):
         name = folder_name(g["title"], g["year"], g["tmdb_id"])
