@@ -124,6 +124,25 @@ class AIService:
         kind = str(out.get("kind") or "")
         return kind if kind in ("animation", "live_action", "footage") else ""
 
+    def title_card(self, images):
+        """An episode title shown on screen in these stills, or ""."""
+        out = extract_json(self._chat(
+            'The pictures are stills from the opening of one TV episode. If one shows the episode\'s title as text, reply with JSON only: '
+            '{"title": "..."} copying it exactly. The name of the series is not the episode title. Otherwise reply {"title": ""}.',
+            [{"type": "text", "text": "Is an episode title shown?"}] + [{"type": "image_url", "image_url": {"url": i}} for i in images]))
+        return str(out.get("title") or "").strip()[:150]
+
+    def match_episode(self, images, series, episodes):
+        """The episode number these stills most likely come from, or 0."""
+        listing = "\n".join("%d. %s: %s" % (e["number"], e["name"], e.get("overview", "")) for e in episodes)[:6000]
+        out = extract_json(self._chat(
+            'The pictures are stills from one TV episode. Pick the episode from the list whose description clearly fits what is shown. '
+            'Reply with JSON only: {"episode": number}. Reply {"episode": 0} unless something specific in the pictures fits one episode.',
+            [{"type": "text", "text": "Series: %s\nEpisodes:\n%s" % (series[:150], listing)}]
+            + [{"type": "image_url", "image_url": {"url": i}} for i in images]))
+        number = out.get("episode")
+        return number if isinstance(number, int) and number in {e["number"] for e in episodes} else 0
+
     def explain(self, what, log_text):
         text = self._chat(
             "You help someone whose disc ripping or video job failed. In under 120 words of plain English say the most likely cause and what "

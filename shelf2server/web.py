@@ -726,6 +726,35 @@ def rip_queue(h):
     h.send_json(_rip(h.app.rip.enqueue, ids, b.get("preset"), bool(b.get("keep_original")), b.get("custom_args"), bool(b.get("remux"))))
 
 
+# ---------------------------------------------------------------- TV discs
+@route("GET", "/api/tv/<id>", role="operator")
+def tv_status(h, id):
+    season = h.query.get("season")
+    h.send_json(_rip(h.app.tv.status, _int(id, "disc"), _int(season, "season") if season not in (None, "") else None))
+
+
+@route("POST", "/api/tv/<id>/rip")
+def tv_rip(h, id):
+    b = h.json()
+    h.audit_target = "disc %s" % id
+    h.send_json(_rip(h.app.tv.start_rip, _int(id, "disc"), b.get("season"), b.get("drive")))
+
+
+@route("POST", "/api/tv/<id>/file")
+def tv_file(h, id):
+    b = h.json()
+    h.audit_target = "disc %s" % id
+    h.send_json(_rip(h.app.tv.start_file, _int(id, "disc"), b.get("items"), b.get("remux")))
+
+
+@route("POST", "/api/tv/<id>/discard")
+def tv_discard(h, id):
+    h.json()
+    h.audit_target = "disc %s" % id
+    _rip(h.app.tv.discard, _int(id, "disc"))
+    h.send_json({"ok": True})
+
+
 # ---------------------------------------------------------------- health alerts and AI helpers
 @route("GET", "/api/alerts", role="operator")
 def alerts(h):

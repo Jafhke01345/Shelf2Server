@@ -21,6 +21,7 @@ from .existing import find_movie, write_beside
 from .jellyfin import JellyfinClient, export_disc, root_for
 from .jfimport import JellyfinImport
 from .rip import RipService
+from .tvrip import TvService
 from .restoration import RestorationService
 from .scanner import ScanService
 from .audio import AudioService
@@ -87,6 +88,7 @@ class App:
         self.ai = AIService(self)
         self.health = HealthService(self)
         self.assistant = AssistantService(self)
+        self.tv = TvService(self)
         self._refresh_timer = None
         self._refresh_lock = threading.Lock()
         if self.config.get("ui_mode") not in ("simple", "advanced"):
@@ -122,7 +124,9 @@ class App:
         except Exception:
             log.exception("could not record job history")
         title = job.get("disc_title") or job.get("title") or "A disc"
-        if kind == "rip" and job.get("status") == "done":
+        if kind == "rip" and job.get("status") == "done" and job.get("mode") == "tvrip":
+            self.notifier.send("rip_done", "Episodes ripped", "%s: check the episode list, then file them." % title)
+        elif kind == "rip" and job.get("status") == "done":
             self.notifier.send("rip_done", "Ready in Jellyfin", "%s is in your library." % title)
         elif kind == "rip" and job.get("status") == "failed":
             self.notifier.send("rip_failed", "Rip failed", "%s: %s" % (title, job.get("error") or job.get("message") or "unknown error"))

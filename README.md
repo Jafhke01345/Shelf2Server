@@ -184,6 +184,16 @@ The default **Auto** profile looks at the video before upscaling and shows what 
 
 Pick a profile yourself to override it.
 
+## TV series and box sets
+
+Open a TV series in the Library and press **Rip episodes** (MakeMKV, a TMDB key and a TV folder are needed).
+
+1. Insert one disc and press **Read and rip**. The episode-length titles are ripped; the "play all" title is left out.
+2. Each title is matched to an episode using, in order: an episode name in the video's or disc's metadata or on a title card, the AI's reading of the frames, then disc order and running time. Title cards and AI matching need AI helpers with a vision model.
+3. Check the list (each row shows a frame and the reason), fix anything, and add them. Files go to `Show (Year) [tmdbid-N]/Season 01/Show (Year) S01E01.mkv`; extras go to `extras/`.
+
+Nothing is named until you confirm. For a box set, repeat per disc. Subtitles are not extracted for TV yet.
+
 ## AI helpers (optional)
 
 Off by default. Run a model server such as [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com) with a small model (Qwen3.5 4B), then turn the helpers on in **Settings, AI helpers**. There is no chat box: the model is only asked small, fixed questions by the app.

@@ -479,7 +479,7 @@ class RipService:
                 raise RipError("A job is already running. Cancel it or wait for it to finish.")
             if any(j["disc_id"] == disc["id"] for j in active):
                 raise RipError("%s is already being worked on" % disc["title"])
-            if mode == "rip" and any(j["mode"] == "rip" and j["drive"] == kw.get("drive") for j in active):
+            if mode in ("rip", "tvrip") and any(j["mode"] in ("rip", "tvrip") and j["drive"] == kw.get("drive") for j in active):
                 raise RipError("A job is already running on that drive")
             self._counter += 1
             self.job = dict({"id": self._counter, "mode": mode, "status": "starting", "stage": "Starting", "percent": 0.0,
@@ -646,11 +646,16 @@ class RipService:
         if job["id"] in self._cancelled:
             raise _Cancelled()
 
+    def spawn(self, job, disc, mk):
+        """Run a TV job on the same footing as a movie job: same stations, progress and cancel."""
+        threading.Thread(target=self._run, args=(job, disc, mk, None), daemon=True, name=job["mode"]).start()
+
     def _run(self, job, disc, mk, base):
         try:
-            self._work(job, disc, mk, base)
-            self._set(job, status="done", stage="Done", percent=100.0, message="Ready in your Jellyfin folder")
-            self.app.after_import()
+            message = self._work(job, disc, mk, base)
+            self._set(job, status="done", stage="Done", percent=100.0, message=message or "Ready in your Jellyfin folder")
+            if job["mode"] != "tvrip":
+                self.app.after_import()
         except _Cancelled:
             self._set(job, status="cancelled", stage="Cancelled", message=self._kept_note(job, "Cancelled."))
         except (RipError, ExportError) as exc:
@@ -701,6 +706,8 @@ class RipService:
         return stage
 
     def _work(self, job, disc, mk, base):
+        if job["mode"] in ("tvrip", "tvfile"):
+            return self.app.tv.work(job, disc, mk)
         if job["mode"] == "rip":
             video = self._rip(job, disc, mk, base)
             weight = 100.0 if job["remux"] else 45.0
@@ -787,7 +794,7 @@ class RipService:
                 self._encode.release()
         self._add_to_library(job, disc, base, pend, out_src, ext)
 
-    def _encode_file(self, job, pend, weight):
+    def _encode_file(self, job, pend, weight, top=100.0):
             self._check_cancel(job)
             hb = self.tools()["handbrake"]
             stage = self._stages[job["id"]]
@@ -796,6 +803,8 @@ class RipService:
             else:
                 extra, ext = ["--preset", job["preset"], "-f", "av_mkv"], ".mkv"
             out = stage / ("encoded" + ext)
+            if out.exists():
+                out.unlink()
             free = shutil.disk_usage(stage).free
             size = pend.stat().st_size
             if size and free < int(size * 0.8):
@@ -806,7 +815,7 @@ class RipService:
                 if line.startswith("Encoding:"):
                     m = PCT_RE.search(line)
                     if m:
-                        self._set(job, percent=round(weight + float(m.group(1)) * (100.0 - weight) / 100.0, 1), message=line[:120])
+                        self._set(job, percent=round(weight + float(m.group(1)) * (top - weight) / 100.0, 1), message=line[:120])
 
             rc, tail = self._exec(job, [hb, "-i", str(pend), "-o", str(out)] + extra, on_hb)
             if rc != 0 or not out.exists() or out.stat().st_size == 0:

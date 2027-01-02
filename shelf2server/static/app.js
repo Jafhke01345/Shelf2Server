@@ -115,6 +115,8 @@ const processDisc = guard(async x => {
   await api('/api/process', { method: 'POST', body: { disc_id: x.id } });
   S.ripDisc = x.id; location.hash = '#rip'; if (S.view === 'rip') route();
 });
+const canTv = x => !!(S.rip.makemkv && x.kind === 'tv' && x.tmdb_id && allowed('operator'));
+const openTv = x => { S.tvDisc = x.id; location.hash = '#tv'; };
 const canNorm = x => !!(adv() && S.rip.audio_norm && S.rip.ffmpeg && x.kind === 'movie' && (x.converted_at || x.origin === 'jellyfin'));
 async function runAudio(id, after) {
   await api('/api/audio/start', { method: 'POST', body: { disc_id: id } });
@@ -253,7 +255,7 @@ async function poll(now) {
 }
 
 /* ---------- router ---------- */
-const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, restoration: viewRestoration, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
+const VIEWS = { scan: viewScan, review: viewReview, library: viewLibrary, dashboard: viewDashboard, rip: viewRip, tv: viewTv, restoration: viewRestoration, settings: viewSettings, movie: viewMovie, setup: viewSetup, admin: viewAdmin };
 function route() {
   const [name, arg] = (location.hash || '#scan').slice(1).split('/');
   S.nav = (S.nav || 0) + 1;
@@ -515,6 +517,77 @@ async function viewRestoration() {
   await refresh();
 }
 
+/* ---------- TV discs: rip, check which episode is which, then file ---------- */
+async function viewTv() {
+  const token = S.viewToken;
+  const dd = await api('/api/discs?' + new URLSearchParams({ kind: 'tv', sort: 'title', order: 'asc', per: 200 }));
+  if (S.view !== 'tv' || S.viewToken !== token) return;
+  const shows = dd.discs.filter(d => d.tmdb_id);
+  if (!shows.length) { $('#view').append(h('h2', {}, 'TV discs'), h('div', { class: 'card' }, h('p', {}, 'No TV series in your Library yet. Scan a box set as TV, or use Add by hand, so it is matched to TMDB.'))); return; }
+  const disc = h('select', { 'aria-label': 'Series' }, shows.map(d => h('option', { value: d.id }, label(d))));
+  if (shows.some(d => d.id === S.tvDisc)) disc.value = S.tvDisc;
+  const season = h('input', { type: 'number', min: 0, max: 99, placeholder: 'From disc label', class: 'wide', 'aria-label': 'Season' });
+  const drive = h('input', { type: 'number', min: 0, max: 99, placeholder: 'Saved drive', class: 'wide', 'aria-label': 'Drive number' });
+  const asRipped = h('input', { type: 'checkbox' });
+  const progress = h('div', { class: 'job' }), review = h('div');
+  let shownFor = '';
+  const startBtn = h('button', { class: 'primary', onclick: guard(async () => {
+    await api('/api/tv/' + disc.value + '/rip', { method: 'POST', body: { season: season.value, drive: drive.value } }); shownFor = ''; tick();
+  }) }, 'Read and rip this disc');
+  function table(st) {
+    const rows = st.pending.items.map(item => {
+      const use = h('select', { 'aria-label': 'What is title ' + item.title }, h('option', { value: 'episode' }, 'Episode'), h('option', { value: 'extra' }, 'Extra'), h('option', { value: 'discard' }, 'Delete'));
+      const ep = h('select', { 'aria-label': 'Episode for title ' + item.title }, h('option', { value: 0 }, 'Choose…'),
+        st.episodes.map(e => h('option', { value: e.number }, 'E' + String(e.number).padStart(2, '0') + ' ' + e.name + (st.have.includes(e.number) ? ' (have it)' : ''))));
+      ep.value = item.episode || 0;
+      return { item, use, ep, el: h('tr', {}, h('td', {}, item.thumb ? h('img', { src: item.thumb, alt: 'Frame from title ' + item.title, width: 160 }) : null),
+        h('td', { class: 'small' }, 'Title ' + item.title, h('br'), Math.round(item.seconds / 60) + ' min'),
+        h('td', {}, use, ' ', ep, item.last ? h('span', { class: 'small' }, ' to E' + item.last) : null,
+          h('div', { class: 'small ' + (item.sure ? 'muted' : 'msg bad') }, (item.sure ? '' : 'Check: ') + item.how))) };
+    });
+    const file = h('button', { class: 'primary', onclick: guard(async () => {
+      const items = rows.map(r => ({ title: r.item.title, use: r.use.value, episode: Number(r.ep.value),
+        last: Number(r.ep.value) === r.item.episode ? r.item.last : 0 }));
+      await api('/api/tv/' + disc.value + '/file', { method: 'POST', body: { items, remux: asRipped.checked } }); shownFor = ''; tick();
+    }) }, 'These are right, add them');
+    const drop = h('button', { class: 'danger', onclick: guard(async () => {
+      if (!await ask('Delete the ripped titles for this series? You would need to rip the disc again.', 'Delete')) return;
+      await api('/api/tv/' + disc.value + '/discard', { method: 'POST', body: {} }); shownFor = ''; tick();
+    }) }, 'Discard');
+    return h('div', { class: 'card' }, h('h2', {}, 'Check the episodes · season ' + st.season),
+      h('p', { class: 'small muted' }, 'Disc order is often not air order. Look at each picture and reason before adding.'),
+      h('div', { class: 'tablewrap' }, h('table', { class: 'episodes' }, h('tbody', {}, rows.map(r => r.el)))),
+      h('label', { class: 'row' }, asRipped, ' Keep as ripped (no HandBrake conversion)'), h('div', { class: 'row' }, file, drop));
+  }
+  async function tick() {
+    clearTimeout(S.tvTimer);
+    if (S.view !== 'tv' || S.viewToken !== token) return;
+    const id = disc.value;
+    let rip; try { rip = await api('/api/rip'); } catch (e) { S.tvTimer = setTimeout(tick, 5000); return; }
+    const mine = (rip.jobs || []).find(x => String(x.disc_id) === id), last = [rip.job, ...rip.history].find(x => x && String(x.disc_id) === id);
+    const j = mine || last;
+    progress.replaceChildren(...(j ? [h('div', { class: 'row sp' }, h('b', {}, j.stage), ripChip(j.status)), h('progress', { class: 'rip', max: 100, value: j.percent }),
+      j.message ? h('p', { class: 'small muted' }, j.message) : null,
+      mine ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST', body: { job_id: mine.id } }); }) }, 'Cancel') : null].filter(Boolean) : []));
+    startBtn.disabled = !!mine;
+    if (mine) { review.replaceChildren(); shownFor = ''; S.tvTimer = setTimeout(tick, 1000); return; }
+    const key = id + ':' + (j ? j.id + j.status : '');
+    if (key === shownFor) return;          // do not redraw over choices being made
+    shownFor = key;
+    let st; try { st = await api('/api/tv/' + id); } catch (e) { review.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
+    if (disc.value !== id) return;
+    startBtn.disabled = !!st.pending;
+    asRipped.checked = !!(rip.defaults.remux_only || !rip.tools.handbrake);   // same choice as Settings
+    review.replaceChildren(...(st.pending ? [table(st)] : []));
+  }
+  disc.onchange = () => { S.tvDisc = Number(disc.value); shownFor = ''; tick(); };
+  $('#view').append(h('h2', {}, 'TV discs'), h('div', { class: 'card' },
+    h('label', {}, 'Series'), disc, h('label', {}, 'Season (0 for specials)'), season, h('label', {}, 'Drive'), drive,
+    h('p', { class: 'small muted' }, 'For a box set, do one disc at a time. Episodes you already have are remembered, so the next disc carries on from there.'),
+    h('div', { class: 'row' }, startBtn)), h('div', { class: 'card jobcard' }, progress), review);
+  tick();
+}
+
 async function viewRip() {
   if (!S.rip.makemkv) {
     $('#view').append(h('h2', {}, 'DVD Upscaling'), h('div', { class: 'card' }, h('p', {}, 'MakeMKV was not found, so discs cannot be ripped here yet.'),
@@ -634,6 +707,7 @@ async function viewRip() {
   });
   setMode(R.mode);
   $('#view').append(h('h2', {}, 'Rip a disc'),
+    h('div', { class: 'row' }, h('button', { type: 'button', onclick: () => { location.hash = '#tv'; } }, 'Ripping a TV series or box set?')),
     h('div', { class: 'card', id: 'ripform' },
       h('label', {}, '1. Which movie is on the disc?'), dd.discs.length ? discSel : h('p', { class: 'muted' }, 'Your library has no movies yet. Scan a UPC first.'),
       h('label', {}, '2. What should happen after ripping?'), cards, body,
@@ -1091,6 +1165,7 @@ function viewLibrary() {
       h('div', { class: 'pt' }, label(x)), price, h('div', { class: 'tags' }, tags),
       h('div', { class: 'pacts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'),
         canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null,
+        canTv(x) ? h('button', { class: 'sm primary', onclick: () => openTv(x) }, 'Episodes') : null,
         adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null,
         adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null,
         canNorm(x) && !x.norm_at ? h('button', { class: 'sm', onclick: guard(() => runAudio(x.id, load)) }, 'Audio') : null,
@@ -1108,7 +1183,8 @@ function viewLibrary() {
       h('td', {}, x.exported_at ? h('span', { class: 'chip ok' }, 'Exported') : h('span', { class: 'chip neutral' }, 'Not exported'), ' ',
         x.in_jellyfin ? h('span', { class: 'chip ok' }, 'In Jellyfin') : null, ' ', x.needs_convert ? h('span', { class: 'chip review' }, 'Needs convert') : x.converted_at ? h('span', { class: 'chip ok' }, 'Ripped') : null, ' ', x.converted_at ? (x.subs_at ? h('span', { class: 'chip ok', title: x.subs_note }, '.en.srt') : x.subs_note === 'Not needed' ? null : h('span', { class: 'chip review', title: x.subs_note }, 'Needs subs')) : null, ' ', x.origin === 'jellyfin' ? h('span', { class: 'chip neutral' }, 'From Jellyfin') : null, ' ', !x.tmdb_id ? h('span', { class: 'chip review' }, 'No match') : null),
       h('td', { class: 'acts' }, h('button', { class: 'sm', onclick: () => { location.hash = '#movie/' + x.id; } }, 'Open'), ' ', h('button', { class: 'sm', onclick: () => editDisc(x, load) }, 'Edit'), ' ',
-        canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null, ' ',
+        canProcess(x) ? h('button', { class: 'sm primary', onclick: () => processDisc(x) }, 'Process disc') : null,
+        canTv(x) ? h('button', { class: 'sm primary', onclick: () => openTv(x) }, 'Episodes') : null, ' ',
         adv() && canProcess(x) ? h('button', { class: 'sm', onclick: () => { S.ripDisc = x.id; location.hash = '#rip'; } }, x.needs_convert ? 'Convert' : 'Rip') : null, ' ',
         adv() && S.rip.mkvtoolnix && x.kind === 'movie' && x.converted_at && !x.subs_at ? h('button', { class: 'sm', onclick: guard(() => extractOne(x.id, load)) }, 'Subtitles') : null, ' ',
         h('button', { class: 'sm', onclick: guard(async () => { const r = await api('/api/discs/' + x.id + '/export', { method: 'POST' }); toast(r.found ? 'Found the movie. Details saved next to ' + r.found : 'No movie file found, so made the folder ' + r.path, 'ok'); load(); }) }, 'Export')));
@@ -1197,6 +1273,7 @@ async function viewMovie(id) {
           h('dl', { class: 'facts' }, facts.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, String(v))])),
           h('div', { class: 'row' }, h('button', { onclick: () => editDisc(d, () => viewMovie(String(d.id))) }, 'Edit details'),
             canProcess(d) ? h('button', { class: 'primary', onclick: () => processDisc(d) }, 'Process disc') : null,
+            canTv(d) ? h('button', { class: 'primary', onclick: () => openTv(d) }, 'Rip episodes') : null,
             adv() && canProcess(d) ? h('button', { onclick: () => { S.ripDisc = d.id; location.hash = '#rip'; } }, d.needs_convert ? 'Convert' : 'Rip') : null,
             canNorm(d) && !d.norm_at ? h('button', { title: 'Adds a second audio track normalized to -16 LUFS; the original stays', onclick: guard(() => runAudio(d.id, () => { if (S.view === 'movie') viewMovie(String(d.id)); })) }, 'Normalize audio') : null),
           d.norm_note ? h('p', { class: 'muted small' }, 'Audio: ' + d.norm_note) : null)),

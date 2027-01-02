@@ -164,7 +164,7 @@ class AutoRip:
                     self.handled.pop(idx)
             if self.waiting and self.waiting["drive"] not in present:
                 self.waiting = None
-        ripping = {j["drive"] for j in self.app.rip.active_jobs() if j["mode"] == "rip"}
+        ripping = {j["drive"] for j in self.app.rip.active_jobs() if j["mode"] in ("rip", "tvrip")}
         for idx, d in sorted(present.items()):
             if idx in ripping:
                 continue

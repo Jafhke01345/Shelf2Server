@@ -187,6 +187,12 @@ class Tmdb:
         append = "credits,release_dates" if kind == "movie" else "credits,content_ratings"
         return normalize_details(self._get("/%s/%d" % (kind, int(tmdb_id)), {"append_to_response": append}), kind)
 
+    def season(self, tv_id, number):
+        """[{number, name, runtime, overview}] for one season."""
+        rows = self._get("/tv/%d/season/%d" % (int(tv_id), int(number))).get("episodes") or []
+        return [{"number": int(e["episode_number"]), "name": str(e.get("name") or ""), "runtime": int(e.get("runtime") or 0),
+                 "overview": str(e.get("overview") or "")[:160]} for e in rows if e.get("episode_number")]
+
     def download_image(self, path, size="w342"):
         status, _, body = self.fetch(self.IMG + size + "/" + path.lstrip("/"), {"Accept": "image/*"})
         if status != 200 or not body:

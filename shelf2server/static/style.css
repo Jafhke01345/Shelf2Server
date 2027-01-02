@@ -244,3 +244,6 @@ h3{font-size:15px;margin:16px 0 6px}
 @media(max-width:720px){.settings-dash{grid-template-columns:minmax(0,1fr);gap:12px}.settings-nav{flex-direction:row;overflow-x:auto;position:static;padding-bottom:4px}.settings-nav button{width:auto;white-space:nowrap;flex:none}}
 .asklist{columns:2;margin:6px 0}
 @media(max-width:720px){.asklist{columns:1}}
+.jobcard:has(>.job:empty){display:none}
+input.wide{width:14em;max-width:100%}
+@media (max-width:600px){.episodes tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}.episodes td{display:block;border:0;padding:4px 0}.episodes select{max-width:100%}}

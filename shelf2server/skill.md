@@ -24,3 +24,9 @@ using it. You cannot run commands or change files yourself. A wrong answer is wo
   tape noise are clues.
 - `live_action`: a produced film or TV programme with real actors, including old black and white features.
 - If the stills disagree or are blank, leave it empty.
+
+## TV episodes
+- A title card is the episode's own name shown as text near the start. Copy it exactly. Credits, the series name
+  and cast names are not title cards.
+- When matching by plot, answer only if something specific is visible (a place, object or event named in one
+  description). Recurring characters and sets fit every episode, so they are not evidence: answer 0.
