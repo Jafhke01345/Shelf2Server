@@ -833,13 +833,37 @@ function explainButton(body) {
   }) }, 'Explain with AI');
   return h('div', {}, b, out);
 }
-function askBar() {
+// "Check /mnt/films against my library" is a look at the disk, not a Library search.
+const wantsCompare = q => /(^|\s)(\/|[a-z]:[\\/])\S/i.test(q) || (/\b(check|compare|scan|sync|match)\b/i.test(q) && /\b(folder|drive|disk|files)\b/i.test(q));
+async function compareInto(out, body, reload) {
+  out.replaceChildren(h('p', { class: 'small muted' }, 'Reading the folder\u2026'));
+  let r; try { r = await api('/api/compare', { method: 'POST', body }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
+  const name = d => d.title + (d.year ? ' (' + d.year + ')' : '');
+  const group = (title, rows, line, open, extra) => rows.length ? h('details', { open: open ? '' : null }, h('summary', {}, title + ' (' + rows.length + ')'),
+    h('ul', { class: 'small asklist' }, rows.map(x => h('li', {}, line(x)))), extra) : null;
+  const link = d => h('a', { href: '#movie/' + d.id }, name(d));
+  const mark = r.update.length ? h('button', { type: 'button', class: 'primary sm', onclick: guard(async () => {
+    if (!await ask('Mark these ' + r.update.length + ' movies as ripped, converted and done? No files are changed.', 'Mark done')) return;
+    const m = await api('/api/discs/bulk', { method: 'POST', body: { action: 'stage', stage: 'done', ids: r.update.map(d => d.id) } });
+    toast(m.moved + ' marked done. Press Check Jellyfin to confirm them there.', 'ok'); await compareInto(out, body, reload); reload();
+  }) }, 'Mark these ' + r.update.length + ' done') : null;
+  out.replaceChildren(h('p', { class: 'small muted' }, r.videos + ' movie files in ' + r.folders.join(', ') + '. Nothing on disk was changed. TV is not checked.'),
+    ...[group('On the drive, but not marked done', r.update, link, true, mark),
+      group('Still needs ripping', r.to_rip, link, true),
+      group('Ripped, waiting for conversion or transfer', r.waiting, link, true),
+      group('Marked done, but not found in this folder', r.missing, link, true),
+      group('Probably the same movie, check the name', r.maybe, x => [x.file + ' \u2192 ', link(x)], true),
+      group('On the drive, not in your Library', r.unknown, x => x.file),
+      group('Already up to date', r.ok, link)].filter(Boolean));
+}
+function askBar(reload) {
   if (!aiOn()) return null;
   const q = h('input', { class: 'grow', type: 'search', 'aria-label': 'Ask about your collection', placeholder: 'Ask: 80s horror I have not ripped yet' });
   const out = h('div');
   const go = guard(async e => {
     e.preventDefault();
     if (!q.value.trim()) return;
+    if (wantsCompare(q.value) && allowed('operator')) { await compareInto(out, { query: q.value }, reload); return; }
     out.replaceChildren(h('p', { class: 'small muted' }, 'Thinking…'));
     let r; try { r = await api('/api/ai/search', { method: 'POST', body: { query: q.value } }); } catch (err) { out.replaceChildren(h('p', { class: 'msg bad' }, err.message)); return; }
     const f = r.filters, used = [f.text && 'text "' + f.text + '"', f.genre, (f.year_from || f.year_to) && (f.year_from || '…') + ' to ' + (f.year_to || '…'), f.status && f.status.replace(/_/g, ' ')].filter(Boolean);
@@ -904,6 +928,8 @@ function viewLibrary() {
     S.tidyWatched = true; watchTidy();
   }) }, 'Tidy folders');
   actions.insertBefore(tidyBtn, actions.querySelector('a'));
+  const cmpBox = h('div', { class: 'jfimport' });
+  if (allowed('operator')) actions.insertBefore(h('button', { 'data-adv': '1', title: 'Shows what is in your Movies folder against what the Library says. Changes nothing until you confirm.', onclick: guard(() => compareInto(cmpBox, {}, () => load())) }, 'Compare folder'), actions.querySelector('a'));
   const valueBar = h('div', { class: 'valuebar' }), priceBox = h('div', { class: 'jfimport' }), audioBox = h('div', { class: 'jfimport' });
   const audioBtn = S.rip.audio_norm && S.rip.ffmpeg ? h('button', { 'data-adv': '1', title: 'Adds a second, level-matched audio track (dynaudnorm then loudnorm at -16 LUFS) to every converted movie that does not have one. The original track stays.', onclick: guard(async () => {
     if (!await ask('Add a normalized stereo audio track to every converted movie that does not have one yet? The video and original audio are kept as they are, but each movie file is rewritten, which takes several minutes per movie and needs free space beside it.', 'Normalize')) return;
@@ -922,7 +948,7 @@ function viewLibrary() {
   }) }, 'Update prices');
   actions.insertBefore(priceBtn, actions.querySelector('a'));
   if (!adv()) actions.querySelectorAll('[data-adv]').forEach(e => e.remove());
-  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, ...[askBar()].filter(Boolean), actions, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
+  $('#view').append(h('div', { class: 'card' }, noticeHost, tools, ...[askBar(() => load())].filter(Boolean), actions, cmpBox, jfBox, priceBox, audioBox, tidyBox, bulk, table, pager, valueBar));
   mountStats(noticeHost, false, true);
   async function watchImport() {
     clearTimeout(S.jfTimer);

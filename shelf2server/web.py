@@ -23,6 +23,7 @@ from . import __version__
 from .auth import LOCAL_USER, REAUTH_WINDOW, ROLES, AuthError, role_at_least, totp_secret, totp_uri
 from .backup import BackupError
 from .branding import DONATIONS
+from .compare import compare, folder_in, videos
 from .config import DIR_KEYS, SECRETS, SENSITIVE, TOOL_KEYS, PathError, check_dir, check_tool_path
 from .db import DISC_FIELDS, DuplicateError
 from .jellyfin import ExportError
@@ -777,6 +778,29 @@ def ai_search(h):
     rows = [r for r in rows if (not f["genre"] or f["genre"].lower() in (r["genres"] or "").lower())
             and (not lo or (r["year"] or "") >= lo) and (not hi or "" < (r["year"] or "") <= hi)]
     h.send_json({"filters": f, "total": len(rows), "discs": [h.app.public_disc(r) for r in rows[:100]]})
+
+
+@route("POST", "/api/compare", role="operator", audit=False)
+def compare_folders(h):
+    body, app = h.json(), h.app
+    folder = str(body.get("folder") or "").strip() or folder_in(str(body.get("query") or "")[:600])
+    configured = [p for p in (app.config.get("movies_dir"),) if p]
+    if folder:
+        real = os.path.realpath(folder)
+        if not os.path.isdir(real):
+            raise HttpError(400, "That folder does not exist: %s" % folder)
+        if os.path.dirname(real) == real:
+            raise HttpError(400, "Choose the folder your movies are in, not the whole drive")
+        inside = any(os.path.commonpath([os.path.realpath(p), real]) == os.path.realpath(p) for p in configured)
+        if not inside:
+            if not role_at_least(h.user["role"], "admin"):
+                raise HttpError(403, "Only an admin can check a folder outside the Movies folder")
+    roots = [folder] if folder else configured
+    if not roots or not all(os.path.isdir(p) for p in roots):
+        raise HttpError(400, "Set your Movies folder in Settings, or name a folder in the question")
+    entries = videos(roots)
+    result = compare(app.db.all_discs(), entries)
+    h.send_json(dict(result, folders=roots, videos=len(entries)))
 
 
 # ---------------------------------------------------------------- subtitles (mkvmerge / mkvextract)

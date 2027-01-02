@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Compare folder: ask "check /mnt/films and compare it with my library" (or press Compare folder) to see what is on the drive but not marked done, what still needs ripping and what is missing. Statuses change only when you confirm.
 - Optional AI helpers (Ollama or any OpenAI-compatible server, off by default): file-name suggestions in folder cleanup, titles from box photos, failed-job explanations and plain-language Library search.
 - A conversion queue, optional multiple ripping stations and health alerts.
 - Settings is now a dashboard: pick a category on the left (across the top on phones) and only its settings are shown.

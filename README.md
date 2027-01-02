@@ -170,6 +170,10 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 - Undo: every run saves an undo file in `data/tidy` (the newest 20 are kept) and the Library shows an Undo button. Files that changed since are left where they are.
 - Afterwards run a library scan in Jellyfin so it sees the new folders. Jellyfin may treat moved files as new items, so watched marks could need checking.
 
+## Compare a folder with the Library
+
+**Library → Compare folder** reads your Movies folder and shows what is there but not marked done, what still needs ripping, what is marked done but missing, and files the Library does not know. With AI helpers on, you can also type it in the Ask box and name a folder: `check /mnt/films and compare it with my library` (folders outside the Movies folder need an admin). It never changes a file, and statuses change only when you press the button. TV is not checked.
+
 ## AI helpers (optional)
 
 Off by default. Install [Ollama](https://ollama.com), run `ollama pull qwen3.5:4b`, then turn the helpers on in **Settings, AI helpers**. Any OpenAI-compatible server works.
