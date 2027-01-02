@@ -435,15 +435,22 @@ def restoration_browse(h):
 def restoration_start(h):
     body = h.json()
     try:
-        job = h.app.restoration.start(str(body.get("source") or ""),
+        job = h.app.restoration.add(str(body.get("source") or ""),
                                       str(body.get("profile") or "auto"),
                                       str(body.get("deinterlace") or "auto"),
                                       body.get("output") or None)
     except RestorationError as exc:
         raise HttpError(400, str(exc))
-    h.audit_target = job.get("source", "")
-    h.audit_detail = "profile=%s" % job.get("profile")
-    h.send_json({"job": job}, 202)
+    h.audit_target = str(body.get("source") or "")
+    h.audit_detail = "profile=%s%s" % (body.get("profile") or "auto", "" if job else " queued")
+    h.send_json({"job": job, "queued": not job}, 202)
+
+
+@route("POST", "/api/restoration/queue/remove")
+def restoration_queue_remove(h):
+    entry = h.json().get("id")
+    h.app.restoration.remove(None if entry is None else str(entry))
+    h.send_json(h.app.restoration.status())
 
 
 @route("POST", "/api/restoration/cancel")

@@ -216,6 +216,18 @@ class RestorationEndToEnd(AppCase):
             self.restore(self.make("Home (2001).mp4"))
         self.assertIn(100.0, seen)
 
+    def test_queued_movies_run_one_after_another(self):
+        first, second = self.make("One.mkv"), self.make("Two.mkv")
+        queue = self.app.restoration
+        self.assertIsNotNone(queue.add(str(first), "conservative"))
+        queue.add(str(second), "conservative")
+        outputs = [first.with_name("One - Restored.mkv"), second.with_name("Two - Restored.mkv")]
+        deadline = time.time() + 60
+        while time.time() < deadline and not (all(o.exists() for o in outputs) and queue._running is None):
+            time.sleep(0.05)
+        self.assertTrue(all(o.exists() for o in outputs), queue.status())
+        self.assertEqual(json.loads(queue.queue_file.read_text()), {"running": None, "queue": []})
+
     def test_picker_lists_only_the_movies_folder(self):
         movie = self.make("Home (2001).mkv")
         (self.movies / "notes.txt").write_text("x")

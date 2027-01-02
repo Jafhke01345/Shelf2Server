@@ -97,6 +97,7 @@ class App:
             self.config.update({"ui_mode": "advanced" if has else "simple", "setup_done": bool(self.config.get("setup_done")) or has})
         if start_workers:
             self.rip.clean_leftovers()
+            self.restoration.pump()          # carry on with upscales that were waiting or interrupted
             self.scanner.start()
             self.backups.start()
             self.autorip.start()

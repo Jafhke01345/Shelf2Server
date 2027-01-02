@@ -247,3 +247,4 @@ h3{font-size:15px;margin:16px 0 6px}
 .jobcard:has(>.job:empty){display:none}
 input.wide{width:14em;max-width:100%}
 @media (max-width:600px){.episodes tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}.episodes td{display:block;border:0;padding:4px 0}.episodes select{max-width:100%}}
+select{max-width:100%}

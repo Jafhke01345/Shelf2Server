@@ -184,7 +184,8 @@ def _is_nvenc_error(message):
 
 
 class RestorationService:
-    """One supervised restoration at a time; queue state is process-local for this first increment."""
+    """One supervised restoration at a time. Others wait in a queue kept on disk, together with the one running,
+    so closing the app or losing power does not lose them: they start again, from the beginning, next time."""
     def __init__(self, app):
         self.app = app
         self.lock = threading.RLock()
@@ -197,6 +198,11 @@ class RestorationService:
         self._device_cache = {"checked_at": 0, "devices": [], "error": ""}
         self.work_root = Path(app.data_dir) / "restoration"
         self.work_root.mkdir(parents=True, exist_ok=True)
+        self.queue_file = Path(app.data_dir) / "restore-queue.json"
+        self.queue_note = ""
+        self._closing = False
+        self._running = None            # the queue entry being worked on, saved until it is over
+        self._queue = self._load_queue()
 
     def tools(self):
         config = getattr(self.app, "config", None)
@@ -234,7 +240,9 @@ class RestorationService:
             config = getattr(self.app, "config", None)
             hardware = {"gpu": config.get("restoration_gpu") if config else "auto",
                         "encoder": config.get("restoration_encoder") if config else "auto"}
-            return {"tools": self.tools(), "profiles": PROFILES, "devices": devices,
+            queue = [{"id": q["id"], "name": Path(q["source"]).name, "profile": q["profile"]} for q in self._queue]
+            return {"tools": self.tools(), "profiles": PROFILES, "devices": devices, "queue": queue,
+                    "queue_note": self.queue_note,
                     "hardware": hardware, "job": job,
                     "history": [dict(x) for x in self.history[-10:]][::-1]}
 
@@ -283,7 +291,8 @@ class RestorationService:
         return {"dir": name, "path": str(here), "parent": None if not name else "/".join(name.split("/")[:-1]),
                 "folders": folders, "files": files}
 
-    def start(self, source, profile="auto", deinterlace="auto", output=None):
+    def _check(self, source, profile, deinterlace, output):
+        """Everything that can be refused before any work starts. Returns (source, destination)."""
         if profile not in PROFILES:
             raise RestorationError("Choose a supported restoration profile")
         if deinterlace not in ("auto", "off", "force", "film"):
@@ -295,8 +304,6 @@ class RestorationService:
         if not tools["ffmpeg"] or not tools["ffprobe"]:
             raise RestorationError("FFmpeg and ffprobe are required for restoration")
         spec = PROFILES[profile]
-        if spec["model"] and getattr(self.app, "ai", None):
-            self.app.ai.unload()                    # give the upscale the whole graphics card
         if spec["model"] and not tools["video2x"]:
             raise RestorationError("Video2X is not installed; install it or choose Conservative")
         try:
@@ -315,32 +322,137 @@ class RestorationService:
             root = None
         if str(source) not in self.picked and not (root and _inside(source, root)):
             raise RestorationError("Choose a movie from your Movies folder, or use Browse")
+        # "Name - Label" is how Jellyfin recognises another version of the same movie.
+        dest = output or source.with_name(source.stem + " - Restored.mkv")
+        if dest.suffix.lower() != ".mkv":
+            raise RestorationError("The output file name must end in .mkv")
+        if not dest.parent.is_dir():
+            raise RestorationError("The output folder does not exist")
+        if dest == source or dest.exists():
+            raise RestorationError("Output already exists; choose a new output name")
+        beside = str(source) in self.picked and dest.parent == source.parent
+        if not (beside or str(dest.parent) in self.picked or (root and _inside(dest, root))):
+            raise RestorationError("Save inside your Movies folder, or use Choose folder")
+        return source, dest
+
+    def _busy(self):
+        """Call with self.lock held. The finishing worker itself does not count: it starts the next one."""
+        thread = self._thread
+        return bool((thread and thread.is_alive() and thread is not threading.current_thread())
+                    or (self.job and self.job.get("status") in ACTIVE))
+
+    def _launch(self, entry):
+        """Call with self.lock held, after _check."""
+        spec = PROFILES[entry["profile"]]
+        if spec["model"] and getattr(self.app, "ai", None):
+            self.app.ai.unload()                    # give the upscale the whole graphics card
+        self._cancel.clear()
+        # Keep the scratch files of the latest failure only; older ones can fill the disk.
+        for old in sorted(self.work_root.glob("job-*"), key=lambda p: p.stat().st_mtime)[:-1]:
+            shutil.rmtree(old, ignore_errors=True)
+        job_id = uuid.uuid4().hex
+        self._running = dict(entry, job=job_id)
+        self._save_queue()
+        self.job = {"id": job_id, "status": "starting", "stage": "queued", "percent": 0,
+                    "source": entry["source"], "output": entry["output"], "profile": entry["profile"],
+                    "message": "Preparing restoration", "started_at": time.time()}
+        self._thread = threading.Thread(target=self._work, args=(dict(self.job), spec, entry["deinterlace"]),
+                                        name="restoration-" + job_id[:8], daemon=True)
+        self._thread.start()
+        return dict(self.job)
+
+    def _entry(self, source, dest, profile, deinterlace):
+        return {"id": uuid.uuid4().hex, "source": str(source), "output": str(dest), "profile": profile,
+                "deinterlace": deinterlace, "attempts": 0,
+                "picked": [p for p in (str(source), str(dest.parent)) if p in self.picked]}
+
+    def start(self, source, profile="auto", deinterlace="auto", output=None):
+        """Start now, or refuse if something is already running."""
+        source, dest = self._check(source, profile, deinterlace, output)
         with self.lock:
-            if (self._thread and self._thread.is_alive()) or (self.job and self.job.get("status") in ACTIVE):
+            if self._busy():
                 raise RestorationError("A restoration job is already running or stopping")
-            job_id = uuid.uuid4().hex
-            # "Name - Label" is how Jellyfin recognises another version of the same movie.
-            dest = output or source.with_name(source.stem + " - Restored.mkv")
-            if dest.suffix.lower() != ".mkv":
-                raise RestorationError("The output file name must end in .mkv")
-            if not dest.parent.is_dir():
-                raise RestorationError("The output folder does not exist")
-            if dest == source or dest.exists():
-                raise RestorationError("Output already exists; choose a new output name")
-            beside = str(source) in self.picked and dest.parent == source.parent
-            if not (beside or str(dest.parent) in self.picked or (root and _inside(dest, root))):
-                raise RestorationError("Save inside your Movies folder, or use Choose folder")
-            self._cancel.clear()
-            # Keep the scratch files of the latest failure only; older ones can fill the disk.
-            for old in sorted(self.work_root.glob("job-*"), key=lambda p: p.stat().st_mtime)[:-1]:
-                shutil.rmtree(old, ignore_errors=True)
-            self.job = {"id": job_id, "status": "starting", "stage": "queued", "percent": 0,
-                        "source": str(source), "output": str(dest), "profile": profile,
-                        "message": "Preparing restoration", "started_at": time.time()}
-            self._thread = threading.Thread(target=self._work, args=(dict(self.job), spec, deinterlace),
-                                            name="restoration-" + job_id[:8], daemon=True)
-            self._thread.start()
-            return dict(self.job)
+            return self._launch(self._entry(source, dest, profile, deinterlace))
+
+    def add(self, source, profile="auto", deinterlace="auto", output=None):
+        """Start now, or wait in line behind what is running. Returns the job, or None when it was queued."""
+        source, dest = self._check(source, profile, deinterlace, output)
+        with self.lock:
+            if any(e and e["output"] == str(dest) for e in self._queue + [self._running if self._busy() else None]):
+                raise RestorationError("That is already in the queue; choose a new output name")
+            entry = self._entry(source, dest, profile, deinterlace)
+            if not self._busy() and not self._queue:
+                return self._launch(entry)
+            self._queue.append(entry)
+            self._save_queue()
+        self.pump()
+        return None
+
+    def remove(self, entry_id=None):
+        """Take one waiting movie out of the queue, or all of them. The running one is cancelled separately."""
+        with self.lock:
+            self._queue = [q for q in self._queue if entry_id is not None and q["id"] != entry_id]
+            self._save_queue()
+
+    def pump(self):
+        """Start the next queued movie if nothing is running."""
+        while not (self._closing or self.app.stopping.is_set()):
+            tidy = getattr(self.app, "tidy", None)
+            with self.lock:
+                if not self._queue or self._busy() or (tidy and tidy.active()):
+                    return
+                tools = self.tools()
+                if not (tools["ffmpeg"] and tools["ffprobe"]):
+                    self.queue_note = "The queue is waiting: FFmpeg and ffprobe were not found"
+                    return
+                entry = self._queue.pop(0)
+                self.picked.update(entry.get("picked") or [])
+                try:
+                    self._check(entry["source"], entry["profile"], entry["deinterlace"], entry["output"])
+                    self._launch(entry)
+                    return
+                except RestorationError as exc:
+                    self.queue_note = "Skipped %s: %s" % (Path(entry["source"]).name, exc)
+                    log.warning(self.queue_note)
+                    self._save_queue()
+
+    def _load_queue(self):
+        """The saved queue, with whatever was interrupted back at the front."""
+        try:
+            data = json.loads(self.queue_file.read_text(encoding="utf-8"))
+            running, waiting = data.get("running"), data.get("queue") or []
+        except (OSError, ValueError, AttributeError):
+            return []
+
+        def valid(q):
+            return (isinstance(q, dict) and q.get("profile") in PROFILES
+                    and all(isinstance(q.get(k), str) for k in ("id", "source", "output", "deinterlace")))
+        queue = [q for q in waiting if valid(q)]
+        if valid(running):
+            name = Path(running["source"]).name
+            # What the interrupted run left behind is of no use: it starts over.
+            shutil.rmtree(self.work_root / ("job-%s" % running.pop("job", "")), ignore_errors=True)
+            try:
+                Path(running["output"] + ".part").unlink()
+            except OSError:
+                pass
+            running["attempts"] = int(running.get("attempts") or 0) + 1
+            if os.path.exists(running["output"]):
+                pass                      # it had finished; only the note of it was not cleared
+            elif running["attempts"] > 2:  # something about it keeps taking the machine down
+                self.queue_note = "%s was interrupted three times, so it was taken out of the queue" % name
+            else:
+                queue.insert(0, running)
+        return queue
+
+    def _save_queue(self):
+        """Call with self.lock held."""
+        try:
+            tmp = self.queue_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"running": self._running, "queue": self._queue}), encoding="utf-8")
+            os.replace(str(tmp), str(self.queue_file))
+        except OSError as exc:
+            log.warning("could not save the restoration queue: %s", exc)
 
     def _update(self, **values):
         with self.lock:
@@ -538,6 +650,15 @@ class RestorationService:
                 self.app.after_import()
             if snapshot.get("status") in ("done", "cancelled"):
                 shutil.rmtree(scratch, ignore_errors=True)
+            # Stopped because the app is closing: leave it saved, to start again next time. Ctrl+C reaches the
+            # encoder at the same moment as the app, so give a "failure" a moment to turn out to be that.
+            if snapshot.get("status") == "failed":
+                self.app.stopping.wait(2)
+            if not (self._closing or self.app.stopping.is_set()):
+                with self.lock:
+                    self._running = None
+                    self._save_queue()
+                self.pump()
 
     def cancel(self):
         self._cancel.set()
@@ -553,6 +674,7 @@ class RestorationService:
         return True
 
     def close(self):
+        self._closing = True
         self.cancel()
         thread = self._thread
         if thread and thread.is_alive():

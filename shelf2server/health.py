@@ -73,6 +73,7 @@ class HealthService:
             try:
                 self.check()
                 self.app.rip.pump()         # a queued conversion that had to wait gets another chance
+                self.app.restoration.pump()
             except Exception:
                 if not self.app.stopping.is_set():
                     log.exception("health check failed")

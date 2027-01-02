@@ -427,8 +427,8 @@ function upscaleForm(st, title, onStarted) {
     let file = name.value.trim();
     if (file && !/\.mkv$/i.test(file)) file += '.mkv';
     const output = file ? (folder || parts(source)[0]) + '/' + file : null;
-    await api('/api/restoration/start', { method: 'POST', body: { source, output, profile: profile.value, deinterlace: deint.value } });
-    toast('Restoration started'); await onStarted();
+    const r = await api('/api/restoration/start', { method: 'POST', body: { source, output, profile: profile.value, deinterlace: deint.value } });
+    toast(r.queued ? 'Added to the queue' : 'Restoration started'); await onStarted();
   });
   return h('div', { class: 'card' }, h('h2', {}, title),
     h('label', {}, 'Movie to upscale'), list,
@@ -438,7 +438,7 @@ function upscaleForm(st, title, onStarted) {
     h('label', {}, 'New file name'), name,
     h('label', {}, 'Restoration profile'), profile, h('label', {}, 'Interlacing'), deint,
     h('p', { class: 'small muted' }, 'Auto looks at the picture size, interlacing and what kind of footage it is, then shows what it chose. Pick a profile yourself to override it.'),
-    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration')));
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start or add to queue')));
 }
 
 /* The same form on the DVD page, for movies already ripped to the server. Progress is shown on the other page. */
@@ -485,6 +485,17 @@ async function viewRestoration() {
         active ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/restoration/cancel', { method: 'POST', body: {} }); toast('Cancellation requested'); await refresh(); }) }, 'Cancel job') : null));
   };
   S.restorationRender = renderJob;
+  const queueBox = h('div');
+  const remove = id => guard(async () => { await api('/api/restoration/queue/remove', { method: 'POST', body: { id } }); await refresh(); });
+  const renderQueue = st => {
+    const q = st.queue || [];
+    queueBox.replaceChildren(...[
+      st.queue_note ? h('p', { class: 'small msg bad' }, st.queue_note) : null,
+      q.length ? h('h3', {}, 'Waiting (' + q.length + ')') : null,
+      ...q.map(e => h('div', { class: 'row sp' }, h('span', { class: 'small' }, e.name, h('span', { class: 'muted' }, ' · ' + ((st.profiles[e.profile] || {}).label || e.profile))),
+        h('button', { class: 'sm', 'aria-label': 'Remove ' + e.name + ' from the queue', onclick: remove(e.id) }, 'Remove'))),
+      q.length > 1 ? h('button', { class: 'sm', onclick: remove(null) }, 'Clear the queue') : null].filter(Boolean));
+  };
   const refresh = async () => {
     if (refreshBusy || S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
     refreshBusy = true;
@@ -493,6 +504,7 @@ async function viewRestoration() {
       if (S.view !== 'restoration' || S.viewToken !== viewToken || !status.isConnected) return;
       tools.textContent = 'FFmpeg: ' + (current.tools.ffmpeg ? 'ready' : 'missing') + ' · ffprobe: ' + (current.tools.ffprobe ? 'ready' : 'missing') + ' · Video2X: ' + (current.tools.video2x ? 'ready' : 'missing');
       renderJob(current.job);
+      renderQueue(current);
     } catch (e) {
       if (e.status === 401) keepPolling = false;
       if (S.view === 'restoration' && S.viewToken === viewToken && status.isConnected) status.replaceChildren(h('p', { class: 'small msg bad' }, 'Could not refresh worker status: ' + e.message));
@@ -512,8 +524,9 @@ async function viewRestoration() {
   };
   $('#view').append(h('h2', {}, 'Home Movie Upscaling'), h('p', { class: 'muted small' }, 'Upscale family recordings and personal videos. Other restoration engines and processing controls stay available here under the hood; this workflow never changes your source file.'),
     upscaleForm(st, 'Upscale a home movie', refresh),
-    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status));
+    h('div', { class: 'card' }, h('div', { class: 'row sp' }, h('h2', {}, 'Worker status'), h('button', { class: 'sm', onclick: guard(refresh) }, 'Refresh')), tools, status, queueBox));
   renderJob(st.job);
+  renderQueue(st);
   await refresh();
 }
 
