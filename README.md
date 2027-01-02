@@ -174,6 +174,16 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 
 **Library → Compare folder** reads your Movies folder and shows what is there but not marked done, what still needs ripping, what is marked done but missing, and files the Library does not know. It never changes a file, and statuses change only when you press the button. TV is not checked.
 
+## Auto upscaling settings
+
+The default **Auto** profile looks at the video before upscaling and shows what it chose:
+
+- **Interlacing:** standard-definition video is sampled for 3:2 pulldown (film on DVD) and interlacing.
+- **Kind of footage:** taken from your Library (genre Animation, archive or personal). If the Library does not know and AI helpers are on, the model looks at three frames.
+- **Profile:** DVD animation or live action by size; HD animation gets the animation model; HD live action, UHD and archive footage are cleaned up without AI upscaling.
+
+Pick a profile yourself to override it.
+
 ## AI helpers (optional)
 
 Off by default. Run a model server such as [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com) with a small model (Qwen3.5 4B), then turn the helpers on in **Settings, AI helpers**. There is no chat box: the model is only asked small, fixed questions by the app.

@@ -435,7 +435,7 @@ function upscaleForm(st, title, onStarted) {
     h('div', { class: 'row' }, h('button', { type: 'button', onclick: guard(() => pickPath(true, path => { folder = path; saveTo.textContent = path; })) }, 'Choose folder…')),
     h('label', {}, 'New file name'), name,
     h('label', {}, 'Restoration profile'), profile, h('label', {}, 'Interlacing'), deint,
-    h('p', { class: 'small muted' }, 'DVD profiles are the default starting point. Choose Animation only for animated material. UHD defaults to conservative 1× processing to avoid unnecessary enlargement.'),
+    h('p', { class: 'small muted' }, 'Auto looks at the picture size, interlacing and what kind of footage it is, then shows what it chose. Pick a profile yourself to override it.'),
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start restoration')));
 }
 
@@ -474,6 +474,7 @@ async function viewRestoration() {
       h('div', {},
         h('div', { class: 'row sp' }, h('strong', {}, j.message || j.status),
           h('span', { class: 'chip ' + (j.status === 'done' ? 'saved' : j.status === 'failed' ? 'failed' : 'working') }, j.status)),
+        j.why ? h('p', { class: 'small' }, j.why) : null,
         progress,
         h('p', { class: 'small muted' }, (j.stage || 'Waiting') + ' · ' + progressLabel + ' · Elapsed ' + mins + ':' + String(secs).padStart(2, '0')),
         j.error ? h('p', { class: 'small msg bad' }, j.error) : null,

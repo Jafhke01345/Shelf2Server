@@ -17,3 +17,10 @@ using it. You cannot run commands or change files yourself. A wrong answer is wo
 - Keep sequel numbers. "Shrek 2" is not "Shrek".
 - Give the title as TMDB lists it, and the year only if you are sure of it.
 - Home videos, family recordings, trailers, extras and TV episodes are not movies: answer with an empty title.
+
+## Judging footage from stills (for upscaling)
+- `animation`: drawn or computer-animated, including anime.
+- `footage`: a home video, camcorder tape, newsreel or historical recording. Handheld framing, date stamps and
+  tape noise are clues.
+- `live_action`: a produced film or TV programme with real actors, including old black and white features.
+- If the stills disagree or are blank, leave it empty.

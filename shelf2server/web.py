@@ -435,7 +435,7 @@ def restoration_start(h):
     body = h.json()
     try:
         job = h.app.restoration.start(str(body.get("source") or ""),
-                                      str(body.get("profile") or "dvd_live_action"),
+                                      str(body.get("profile") or "auto"),
                                       str(body.get("deinterlace") or "auto"),
                                       body.get("output") or None)
     except RestorationError as exc:

@@ -15,12 +15,14 @@ import time
 import uuid
 from pathlib import Path
 
+from . import autoprofile
 from .rip import find_tool
 
 log = logging.getLogger("shelf2server.restoration")
 ACTIVE = ("starting", "probing", "preparing", "upscaling", "encoding", "validating", "cancelling")
 VIDEO_TYPES = (".mkv", ".mp4", ".m4v", ".mov", ".ts", ".m2ts")
 PROFILES = {
+    "auto": {"label": "Auto · pick for me", "source": "any", "model": "", "scale": 1},
     "dvd_live_action": {"label": "DVD · Live action", "source": "dvd", "model": "realesrgan-plus", "scale": 4, "native": True},
     # Much lighter network than realesrgan-plus. Needs a Video2X newer than 6.4.0.
     "dvd_live_action_fast": {"label": "DVD · Live action (fast)", "source": "dvd", "model": "realesr-generalv3", "scale": 4, "native": True},
@@ -66,7 +68,7 @@ def _drain(pipe, tail, on_output):
     pipe.close()
 
 
-def _run(args, timeout=30, cancel_event=None, process_callback=None, on_output=None):
+def _run(args, timeout=30, cancel_event=None, process_callback=None, on_output=None, report=False):
     """Run an argv command with bounded polling so long GPU/FFmpeg stages can be cancelled."""
     try:
         p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -111,7 +113,7 @@ def _run(args, timeout=30, cancel_event=None, process_callback=None, on_output=N
             out, err = (bytes(t).decode("utf-8", "replace") for t in tails)
         if p.returncode:
             raise RestorationError("%s failed: %s" % (Path(args[0]).name, _without_gpu_dump(err or out)[-1200:]))
-        return out
+        return err if report else out           # some FFmpeg filters report on stderr
     finally:
         if process_callback:
             process_callback(None)
@@ -279,7 +281,7 @@ class RestorationService:
         return {"dir": name, "path": str(here), "parent": None if not name else "/".join(name.split("/")[:-1]),
                 "folders": folders, "files": files}
 
-    def start(self, source, profile="dvd_live_action", deinterlace="auto", output=None):
+    def start(self, source, profile="auto", deinterlace="auto", output=None):
         if profile not in PROFILES:
             raise RestorationError("Choose a supported restoration profile")
         if deinterlace not in ("auto", "off", "force", "film"):
@@ -347,8 +349,16 @@ class RestorationService:
         with self.lock:
             self._proc = process
 
-    def _run_step(self, args, timeout=86400, on_output=None):
-        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process, on_output=on_output)
+    def _run_step(self, args, timeout=86400, on_output=None, report=False):
+        return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process, on_output=on_output, report=report)
+
+    def _fast_model(self):
+        """The light live-action model only ships with Video2X builds newer than 6.4.0."""
+        video2x = self.tools()["video2x"]
+        try:
+            return bool(video2x) and "generalv3" in _run([video2x, "--help"], 30)
+        except RestorationError:
+            return False
 
     def _check_cancel(self):
         if self._cancel.is_set() or self.app.stopping.is_set():
@@ -365,6 +375,18 @@ class RestorationService:
             self._update(status="probing", stage="probe", message="Inspecting source media")
             info = probe_media(source, self.tools()["ffprobe"])
             self._check_cancel()
+            if job["profile"] == "auto":
+                self._update(message="Working out the best settings")
+                key, deinterlace, why = autoprofile.choose(self.app, self._run_step, self.tools()["ffmpeg"], source, info,
+                                                           scratch, self._fast_model())
+                self._check_cancel()
+                spec = PROFILES[key]
+                if spec["model"] and not self.tools()["video2x"]:
+                    raise RestorationError("Video2X is not installed; install it or choose Conservative")
+                job["profile"] = key
+                self._update(profile=key, why="Auto chose %s (%s)" % (spec["label"], why))
+                if spec["model"]:
+                    self.app.ai.unload()
             intermediate = source
             # Only "film" drops frames. Auto keeps every frame: camcorder video is truly interlaced.
             interlaced = _is_interlaced(info)

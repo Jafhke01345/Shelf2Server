@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Upscaling has an Auto choice (now the default): it picks the profile and interlacing from the picture size, field pattern, Library details and, with AI on, a few frames, and says why.
 - Compare folder: see what is in the Movies folder but not marked done, what still needs ripping and what is missing.
 - AI helpers now run tasks by themselves (check Jellyfin and the Movies folder, update the tiles and, if you allow it, tidy names), guided by `skill.md`. The Library's Ask box is gone.
 - Optional AI helpers (Ollama or any OpenAI-compatible server, off by default): file-name suggestions in folder cleanup, titles from box photos, failed-job explanations and plain-language Library search.

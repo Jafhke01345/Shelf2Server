@@ -151,7 +151,7 @@ class App:
                 with lock:
                     job = dict(job)
             return {k: job.get(k) for k in keys if k in job}
-        restoration = job_of(self.restoration, ("id", "status", "stage", "percent", "message", "profile",
+        restoration = job_of(self.restoration, ("id", "status", "stage", "percent", "message", "profile", "why",
                                                      "started_at", "finished_at", "output", "error"))
         if restoration and restoration.get("started_at"):
             restoration["elapsed_seconds"] = max(0, int((restoration.get("finished_at") or time.time()) - restoration["started_at"]))
