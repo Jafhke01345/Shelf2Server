@@ -18,6 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import encoders
 from . import filedialog
 from . import __version__
 from .auth import LOCAL_USER, REAUTH_WINDOW, ROLES, AuthError, role_at_least, totp_secret, totp_uri
@@ -540,6 +541,8 @@ def put_config(h):
         gpu = str(changes["restoration_gpu"])
         if gpu != "auto" and not gpu.isdigit():
             raise HttpError(400, "Choose Auto-detect or a listed GPU")
+    if changes.get("video_encoder") not in (None,) + encoders.SETTINGS:
+        raise HttpError(400, "Unknown video encoder")
     if changes.get("restoration_encoder") not in (None, "auto", "cpu", "gpu"):
         raise HttpError(400, "Choose Auto, CPU or GPU encoding")
     if changes.get("oidc_default_role") not in (None, "") + ROLES:
@@ -645,6 +648,11 @@ def rip_titles(h):
 def rip_presets(h):
     names = h.app.rip.presets()
     h.send_json({"presets": names, "popular": h.app.rip.popular_presets(names)})
+
+
+@route("GET", "/api/rip/encoders", role="operator")
+def rip_encoders(h):
+    h.send_json({"found": [{"id": k, "name": encoders.NAMES[k]} for k in encoders.families(h.app.rip.hardware_encoders())]})
 
 
 @route("POST", "/api/rip/start")

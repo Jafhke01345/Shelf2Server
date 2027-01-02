@@ -115,6 +115,8 @@ Install MKVToolNix (see the setup guide; on Arch it is `sudo pacman -S mkvtoolni
 
 ## Ripping discs (MakeMKV and HandBrake)
 
+**Graphics chip encoding:** with a HandBrake preset, conversions use NVENC, Quick Sync, VCE or VideoToolbox when HandBrake reports one, and are redone on the processor if that fails. It is much faster, but files are usually larger for the same picture quality. To prefer size over speed, set Settings > Video encoder to "Processor only". AV1, VP9, Production and already-hardware presets, and your own custom options, are left as they are.
+
 Optional. If `makemkvcon` is installed, a **Rip** tab appears; without it the app works as a catalog only.
 HandBrake is optional too: with only MakeMKV you can keep the MKV as ripped.
 
@@ -139,7 +141,7 @@ The **Restore** page is an optional second-stage workflow for video files alread
 
 - Install FFmpeg/ffprobe and Video2X 6.x on the host. Video2X's current CLI uses `-i`, `-o`, `-p realesrgan`, `-s`, and `--realesrgan-model`; GPU enumeration/selection is available with `--list-devices` / `-d` ([Video2X command-line guide](https://docs.video2x.org/running/command-line.html)).
 - Choose a source file inside the configured Movies folder, a profile, and interlace handling. Automatic deinterlaces interlaced sources and keeps every frame. For a film on DVD with 3:2 pulldown, pick "Film on DVD", which also drops the repeated frames; do not use it on camcorder video. Review results before batch use.
-- The final MKV maps source audio/subtitles, metadata and chapters, then validates the output before publishing it atomically. NVENC is attempted first; if FFmpeg reports an NVENC-specific failure, the worker retries with CPU x264. Other encode failures are reported rather than silently changing settings.
+- The final MKV maps source audio/subtitles, metadata and chapters, then validates the output before publishing it atomically. A hardware encoder (NVENC, Quick Sync, AMF or VideoToolbox) is attempted first; if FFmpeg reports that it cannot start, the worker retries with CPU x264. Other encode failures are reported rather than silently changing settings.
 - Scratch work lives in `data/restoration/job-<id>`. Failed work is retained for diagnosis; completed/cancelled scratch is removed. Source files are never deleted.
 - The worker is one job at a time and in-memory: it supports live cancellation of FFmpeg/Video2X subprocesses, retains failed scratch for diagnosis, and removes successful/cancelled scratch. Durable queues and automatic crash-resume are not yet implemented. Do not treat output-exists as proof of a completed job.
 

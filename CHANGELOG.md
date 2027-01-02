@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Conversions use the graphics chip automatically (NVENC, Quick Sync, VCE, VideoToolbox) and fall back to the processor; Settings can force either. Upscaling's final encode now tries Intel, AMD and Apple encoders too.
 - TV discs and box sets: rip the episodes on a disc, have titles matched by title card, metadata, AI and running time, confirm the list, and file them into season folders.
 - Upscaling has an Auto choice (now the default): it picks the profile and interlacing from the picture size, field pattern, Library details and, with AI on, a few frames, and says why.
 - Compare folder: see what is in the Movies folder but not marked done, what still needs ripping and what is missing.

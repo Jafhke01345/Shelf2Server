@@ -1385,6 +1385,16 @@ async function viewSettings() {
   const ripDrive = h('input', { type: 'number', min: 0, max: 99, value: c.rip_drive == null ? 0 : c.rip_drive }), ripStage = h('input', { value: c.rip_staging_dir || '', placeholder: 'Blank = inside the app data folder. Needs room for a whole disc.' });
   const ripRemux = h('input', { type: 'checkbox' }); ripRemux.checked = !!c.rip_remux_only;
   const ripPreset = h('select', { 'aria-label': 'Default HandBrake preset', disabled: true }, h('option', { value: c.rip_preset }, c.rip_preset));
+  const ripEncoder = h('select', { 'aria-label': 'Video encoder' }), encoderMsg = h('p', { class: 'small muted' }, 'Looking for a graphics chip…');
+  const encoderOptions = found => {
+    ripEncoder.replaceChildren(h('option', { value: 'auto' }, 'Automatic (graphics chip if there is one)'), h('option', { value: 'software' }, 'Processor only (slower, smaller files)'),
+      ...found.map(e => h('option', { value: e.id }, e.name)));
+    if (c.video_encoder && ![...ripEncoder.options].some(o => o.value === c.video_encoder)) ripEncoder.append(h('option', { value: c.video_encoder }, c.video_encoder + ' (not found)'));
+    ripEncoder.value = c.video_encoder || 'auto';
+  };
+  encoderOptions([]);
+  api('/api/rip/encoders').then(r => { encoderOptions(r.found); encoderMsg.textContent = r.found.length ? 'Found: ' + r.found.map(e => e.name).join(', ') + '. Custom HandBrake options are never changed.' : 'HandBrake found no graphics encoder, so the processor is used.'; })
+    .catch(() => { encoderMsg.textContent = ''; });
   const toolMsg = h('div', { class: 'small' });
   const showTools = t => toolMsg.replaceChildren(h('div', {}, h('span', { class: 'chip ' + (t.makemkv ? 'ok' : 'review') }, t.makemkv ? 'MakeMKV found' : 'MakeMKV not found'), ' ', h('span', { class: 'mono small muted' }, t.makemkv_path)),
     h('div', {}, h('span', { class: 'chip ' + (t.handbrake ? 'ok' : 'review') }, t.handbrake ? 'HandBrake found' : 'HandBrake not found'), ' ', h('span', { class: 'mono small muted' }, t.handbrake_path)));
@@ -1394,10 +1404,10 @@ async function viewSettings() {
     h('p', { class: 'muted small' }, 'Optional. The Rip tab appears once MakeMKV is found. Neither program is bundled; install them yourself (the setup guide shows how). On Linux, also add yourself to the optical group (sudo usermod -aG optical $USER, then log out and in) so the drive is readable.'),
     toolMsg, h('label', {}, 'makemkvcon path'), mkPath, h('label', {}, 'HandBrakeCLI path'), hbPath,
     h('label', {}, 'Default drive number (0 is the first drive)'), ripDrive, h('label', {}, 'Staging folder'), ripStage, h('label', {}, 'Folder for kept original MKVs'), ripKeep,
-    h('label', { class: 'row' }, ripRemux, ' Direct MKV remux by default (skip HandBrake)'), h('label', {}, 'Default HandBrake preset'), ripPreset,
+    h('label', { class: 'row' }, ripRemux, ' Direct MKV remux by default (skip HandBrake)'), h('label', {}, 'Default HandBrake preset'), ripPreset, h('label', {}, 'Video encoder'), ripEncoder, encoderMsg,
     h('div', { class: 'row' }, h('button', { class: 'primary', onclick: guard(async () => {
       const card = S.touchedCard;
-      await api('/api/config', { method: 'PUT', body: { makemkvcon_path: mkPath.value, handbrake_path: hbPath.value, rip_drive: Number(ripDrive.value) || 0, rip_staging_dir: ripStage.value, rip_originals_dir: ripKeep.value, rip_remux_only: ripRemux.checked, rip_preset: ripPreset.value } });
+      await api('/api/config', { method: 'PUT', body: { makemkvcon_path: mkPath.value, handbrake_path: hbPath.value, rip_drive: Number(ripDrive.value) || 0, rip_staging_dir: ripStage.value, rip_originals_dir: ripKeep.value, rip_remux_only: ripRemux.checked, rip_preset: ripPreset.value, video_encoder: ripEncoder.value } });
       S.rip = (await api('/api/state')).rip; updateNav(); toast('Saved', 'ok'); await redrawSettings(card);
     }) }, 'Save')));
   const subIn = (key, label) => h('input', { value: c[key] || '', placeholder: 'Leave blank to find ' + label + ' automatically', 'data-key': key });
@@ -1488,8 +1498,8 @@ async function viewSettings() {
     };
     const drawEncoder = () => {
       encoderChoices.replaceChildren();
-      choice(encoderChoices, 'Automatic', 'Use NVIDIA NVENC when available; fall back to CPU x264 if needed.', (c.restoration_encoder || 'auto') === 'auto', guard(() => saveEncoder('auto')));
-      choice(encoderChoices, 'GPU · NVENC', 'Fast hardware video encoding on a supported NVIDIA GPU.', c.restoration_encoder === 'gpu', guard(() => saveEncoder('gpu')));
+      choice(encoderChoices, 'Automatic', 'Use the graphics chip (NVIDIA, Intel, AMD or Apple) when it works; otherwise the processor.', (c.restoration_encoder || 'auto') === 'auto', guard(() => saveEncoder('auto')));
+      choice(encoderChoices, 'Graphics chip only', 'Fast hardware encoding. Stops with an error if none works.', c.restoration_encoder === 'gpu', guard(() => saveEncoder('gpu')));
       choice(encoderChoices, 'CPU · x264', 'Software encoding on the processor. Slower, with broad compatibility.', c.restoration_encoder === 'cpu', guard(() => saveEncoder('cpu')));
     };
     const detect = guard(async () => {

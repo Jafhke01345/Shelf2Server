@@ -21,6 +21,7 @@ import time
 from collections import deque
 from pathlib import Path
 
+from . import encoders
 from .jellyfin import ExportError, root_for
 
 log = logging.getLogger("shelf2server.rip")
@@ -366,6 +367,18 @@ class RipService:
         if not path:
             raise RipError("MakeMKV (makemkvcon) was not found. Install it, or set its path in Settings.")
         return path
+
+    def hardware_encoders(self):
+        """The hardware encoders HandBrake can use here (asked once per HandBrake install)."""
+        hb = self.tools()["handbrake"]
+        if not hb:
+            return []
+        if getattr(self, "_hw", (None, None))[0] != hb:
+            try:
+                self._hw = (hb, encoders.parse_handbrake("\n".join(_capture([hb, "--help"], 30))))
+            except RipError:
+                return []          # ask again next time
+        return self._hw[1]
 
     # -- queries ---------------------------------------------------------------------
     def drives(self):
@@ -809,7 +822,11 @@ class RipService:
             size = pend.stat().st_size
             if size and free < int(size * 0.8):
                 raise RipError("Not enough free space in %s to convert (need about %.1f GB)." % (stage.parent, size * 0.8 / 1e9))
-            self._set(job, status="encoding", stage="Converting with HandBrake", percent=weight, message="Starting")
+            hw = "" if job["custom_args"] else encoders.choose(self.app.config.get("video_encoder"), self.hardware_encoders(),
+                                                               job["preset"])
+            name = encoders.NAMES[hw.split("_")[0]] if hw else ""
+            self._set(job, status="encoding", stage="Converting with HandBrake" + (" · " + name if name else ""),
+                      percent=weight, message="Starting", encoder=hw or "software")
 
             def on_hb(line):
                 if line.startswith("Encoding:"):
@@ -817,7 +834,15 @@ class RipService:
                     if m:
                         self._set(job, percent=round(weight + float(m.group(1)) * (top - weight) / 100.0, 1), message=line[:120])
 
-            rc, tail = self._exec(job, [hb, "-i", str(pend), "-o", str(out)] + extra, on_hb)
+            cmd = [hb, "-i", str(pend), "-o", str(out)] + extra
+            rc, tail = self._exec(job, cmd + (encoders.handbrake_args(hw) if hw else []), on_hb)
+            if hw and (rc != 0 or not out.exists() or out.stat().st_size == 0):
+                self._check_cancel(job)
+                if out.exists():
+                    out.unlink()
+                self._set(job, stage="Converting with HandBrake · processor", percent=weight, encoder="software",
+                          message=name + " did not work, so this one is being converted on the processor")
+                rc, tail = self._exec(job, cmd, on_hb)
             if rc != 0 or not out.exists() or out.stat().st_size == 0:
                 raise RipError("HandBrake failed: %s." % ((tail[-1] if tail else "no output")[:300]))
             return out, ext

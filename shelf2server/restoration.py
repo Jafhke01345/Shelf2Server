@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 
+from . import encoders
 from . import autoprofile
 from .rip import find_tool
 
@@ -173,11 +174,12 @@ def _video2x_devices(output):
 
 
 def _is_nvenc_error(message):
-    """Recognize common FFmpeg/NVIDIA encoder initialization failures for CPU fallback."""
+    """Recognize common FFmpeg hardware encoder start-up failures (NVENC, Quick Sync, AMF, VideoToolbox)."""
     value = str(message or "").lower()
     return any(token in value for token in (
         "nvenc", "libnvidia-encode", "no capable devices found",
         "cannot load libnvidia-encode", "nvidia encode",
+        "_qsv", "mfx session", "_amf", "amfrt", "_videotoolbox",
     ))
 
 
@@ -352,6 +354,29 @@ class RestorationService:
     def _run_step(self, args, timeout=86400, on_output=None, report=False):
         return _run(args, timeout, cancel_event=self._cancel, process_callback=self._set_process, on_output=on_output, report=report)
 
+    def _encode_on_hardware(self, head, target, software, partial, setting):
+        """Try each hardware encoder FFmpeg has. "auto" ends on the processor; "gpu" reports the failure instead."""
+        try:
+            listing = _run([self.tools()["ffmpeg"], "-hide_banner", "-encoders"], 30)
+        except RestorationError:
+            listing = ""
+        candidates = encoders.ffmpeg_available(listing)
+        for n, (_, name, args) in enumerate(candidates):
+            self._check_cancel()
+            self._update(message="Encoding on %s" % name)
+            try:
+                self._run_step(head + args + target, 7 * 86400)
+                return
+            except RestorationError as exc:
+                if self._cancel.is_set() or not _is_nvenc_error(str(exc)) or (setting == "gpu" and n == len(candidates) - 1):
+                    raise
+                try:
+                    partial.unlink()
+                except OSError:
+                    pass
+        self._update(message="No working hardware encoder; encoding on the processor with x264")
+        self._run_step(software, 7 * 86400)
+
     def _fast_model(self):
         """The light live-action model only ships with Video2X builds newer than 6.4.0."""
         video2x = self.tools()["video2x"]
@@ -469,18 +494,7 @@ class RestorationService:
                 self._update(message="Encoding on CPU · x264")
                 self._run_step(x264, 7 * 86400)
             else:
-                try:
-                    # Without "-b:v 0" NVENC caps the bitrate at about 2 Mbit/s whatever -cq says.
-                    self._run_step(encode_args + scale + ["-c:v", "h264_nvenc", "-rc", "vbr", "-cq", "19", "-b:v", "0"] + target, 7 * 86400)
-                except RestorationError as exc:
-                    if encoder == "gpu" or self._cancel.is_set() or not _is_nvenc_error(str(exc)):
-                        raise
-                    try:
-                        partial.unlink()
-                    except OSError:
-                        pass
-                    self._update(message="NVENC unavailable; retrying with CPU x264")
-                    self._run_step(x264, 7 * 86400)
+                self._encode_on_hardware(encode_args + scale, target, x264, partial, encoder)
             self._check_cancel()
             self._update(status="validating", stage="verify", message="Verifying completed file")
             result = probe_media(partial, self.tools()["ffprobe"])

@@ -23,6 +23,7 @@ DEFAULTS = {
     "rip_drive": 0,             # MakeMKV drive index (disc:0 is the first drive)
     "rip_remux_only": True,     # True = keep MakeMKV's MKV as is, skip HandBrake
     "rip_preset": "Fast 1080p30",
+    "video_encoder": "auto",     # conversions: auto, software, or nvenc / qsv / vce / vt
     "rip_custom_args": "",      # last custom HandBrake options typed on the Rip screen
     "rip_auto_eject": True,     # open the tray when a rip is finished, ready for the next disc
     "rip_strict_title": False,  # stop and ask when the main title is uncertain (instead of the best guess)
