@@ -228,6 +228,25 @@ class RestorationEndToEnd(AppCase):
         self.assertTrue(all(o.exists() for o in outputs), queue.status())
         self.assertEqual(json.loads(queue.queue_file.read_text()), {"running": None, "queue": []})
 
+    def test_queue_a_whole_season_from_the_tv_folder(self):
+        season = Path(self.tmp) / "TV" / "Show" / "Season 01"
+        season.mkdir(parents=True)
+        self.app.config.update({"tv_dir": str(Path(self.tmp) / "TV")})
+        movie = self.make("a.mkv")
+        for name in ("E01", "E02", "E03"):
+            (season / (name + ".mkv")).write_bytes(movie.read_bytes())
+        (season / "E03 - Restored.mkv").write_bytes(b"done before")
+        queue = self.app.restoration
+        self.assertIn("TV: Show/Season 01", [f["label"] for f in queue.library()["folders"]])
+        self.assertEqual(queue.add_folder(str(season), "conservative")["added"], 2)
+        with self.assertRaises(RestorationError):
+            queue.add_folder(str(season.parents[1].parent), "conservative")
+        deadline = time.time() + 60
+        while time.time() < deadline and not (queue._running is None and not queue._queue and (season / "E02 - Restored.mkv").exists()):
+            time.sleep(0.05)
+        self.assertTrue((season / "E01 - Restored.mkv").exists() and (season / "E02 - Restored.mkv").exists(), queue.status())
+        self.assertEqual((season / "E03 - Restored.mkv").read_bytes(), b"done before")
+
     def test_picker_lists_only_the_movies_folder(self):
         movie = self.make("Home (2001).mkv")
         (self.movies / "notes.txt").write_text("x")

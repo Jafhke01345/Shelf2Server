@@ -312,6 +312,10 @@ def _capture(cmd, timeout):
     return res.stdout.decode("utf-8", "replace").splitlines()
 
 
+def _holds_drive(job):
+    return job["mode"] in ("rip", "tvrip") and not job.get("ripped")
+
+
 # ---------------------------------------------------------------- the service
 class RipService:
     """Rip a disc with MakeMKV, convert with HandBrake, file it into the library. One job at a time unless
@@ -430,6 +434,13 @@ class RipService:
         with self.lock:
             return [dict(j) for j in self._jobs.values() if j["status"] in ACTIVE]
 
+    def reading_jobs(self):
+        """Jobs that still need their drive."""
+        return [j for j in self.active_jobs() if _holds_drive(j)]
+
+    def _converting(self):
+        return any(j["mode"] == "convert" for j in self.active_jobs())
+
     def stations(self):
         try:
             return max(1, min(int(self.app.config.get("rip_stations") or 1), 8))
@@ -446,6 +457,7 @@ class RipService:
             d = self.app.db.get_disc(q["disc_id"])
             q["title"] = d["title"] if d else "Removed movie"
         return {"tools": self.tools_public(), "job": job, "jobs": jobs, "stations": self.stations(), "queue": queue,
+                "reading": len([j for j in jobs if _holds_drive(j)]),
                 "queue_note": self.queue_note, "history": history, "waiting": self.waiting(),
                 "defaults": {"remux_only": self.app.config.get("rip_remux_only"),
                              "preset": self.app.config.get("rip_preset"),
@@ -488,12 +500,19 @@ class RipService:
     def _new_job(self, mode, disc, **kw):
         with self.lock:
             active = [j for j in self._jobs.values() if j["status"] in ACTIVE]
-            if len(active) >= self.stations():
-                raise RipError("A job is already running. Cancel it or wait for it to finish.")
-            if any(j["disc_id"] == disc["id"] for j in active):
-                raise RipError("%s is already being worked on" % disc["title"])
-            if mode in ("rip", "tvrip") and any(j["mode"] in ("rip", "tvrip") and j["drive"] == kw.get("drive") for j in active):
+            # Only a job still reading a disc holds a station. Converting and filing carry on behind it.
+            reading = [j for j in active if _holds_drive(j)]
+            if mode in ("rip", "tvrip") and any(j["drive"] == kw.get("drive") for j in reading):
                 raise RipError("A job is already running on that drive")
+            if mode in ("rip", "tvrip") and len(reading) >= self.stations():
+                raise RipError("A job is already running. Cancel it or wait for it to finish.")
+            if mode == "convert" and any(j["mode"] == "convert" for j in active):
+                raise RipError("A conversion is already running. Queue this one, or wait for it to finish.")
+            # The next disc of a box set may be ripped while the last one is still being filed.
+            tv = ("tvrip", "tvfile")
+            if any(j["disc_id"] == disc["id"] and not (mode in tv and j["mode"] in tv and (mode, j["mode"]) != ("tvrip", "tvrip"))
+                   for j in active):
+                raise RipError("%s is already being worked on" % disc["title"])
             self._counter += 1
             self.job = dict({"id": self._counter, "mode": mode, "status": "starting", "stage": "Starting", "percent": 0.0,
                              "message": "", "disc_id": disc["id"], "disc_title": disc["title"], "drive": 0,
@@ -552,7 +571,7 @@ class RipService:
         """Start queued conversions while a station is free."""
         while not self.app.stopping.is_set():
             tidy = getattr(self.app, "tidy", None)
-            if len(self.active_jobs()) >= self.stations() or (tidy and tidy.active()):
+            if self._converting() or (tidy and tidy.active()):
                 return
             with self.lock:
                 if not self._queue:
@@ -562,7 +581,7 @@ class RipService:
             try:
                 self.convert(item["disc_id"], item.get("preset"), item.get("keep_original"), item.get("custom_args"), item.get("remux"))
             except (RipError, ExportError) as exc:
-                if len(self.active_jobs()) >= self.stations():      # someone else took the station first: keep it queued
+                if self._converting():      # someone else started a conversion first: keep it queued
                     with self.lock:
                         self._queue.insert(0, item)
                         self._save_queue()

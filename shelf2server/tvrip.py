@@ -13,6 +13,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import threading
 from collections import deque
 from pathlib import Path
 
@@ -94,23 +95,65 @@ def present_episodes(series_dir, season):
 class TvService:
     def __init__(self, app):
         self.app = app
+        self.lock = threading.RLock()      # a disc being ripped and another being filed share one list
 
     # -- where things are ------------------------------------------------------------
     def _manifest_path(self, disc_id):
         return Path(self.app.data_dir) / "tv" / ("%d.json" % int(disc_id))
 
-    def manifest(self, disc_id):
+    def batches(self, disc_id):
+        """The ripped discs of this series that are waiting to be checked or filed, oldest first."""
         try:
-            return json.loads(self._manifest_path(disc_id).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
+            data = json.loads(self._manifest_path(disc_id).read_text(encoding="utf-8"))
+            if "items" in data:                       # saved by the first version: one disc only
+                data = {"batches": [dict(data, id=1)]}
+            return list(data["batches"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return []
 
-    def _save(self, disc_id, data):
-        path = self._manifest_path(disc_id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(str(tmp), str(path))
+    def _put(self, disc_id, batch):
+        """Save one disc's list without touching the others; an emptied one goes away with its files."""
+        with self.lock:
+            others = [b for b in self.batches(disc_id) if b["id"] != batch["id"]]
+            if batch["items"]:
+                others.append(batch)
+            else:
+                shutil.rmtree(self._folder(disc_id, batch["id"]), ignore_errors=True)
+            path = self._manifest_path(disc_id)
+            if not others:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                return
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"batches": sorted(others, key=lambda b: b["id"])}), encoding="utf-8")
+            os.replace(str(tmp), str(path))
+
+    def _folder(self, disc_id, batch_id):
+        return self.app.rip._staging_root() / "pending" / ("tv-%d" % disc_id) / ("disc-%d" % batch_id)
+
+    def _in_use(self, disc_id):
+        return {j.get("batch") for j in self.app.rip.active_jobs() if j["disc_id"] == disc_id and j["mode"] in ("tvrip", "tvfile")}
+
+    def manifest(self, disc_id):
+        """The oldest disc that is ready to be checked, or None."""
+        busy = self._in_use(int(disc_id))
+        return next((b for b in self.batches(disc_id) if b["id"] not in busy), None)
+
+    def _spoken_for(self, disc_id, season, skip=None):
+        """Episode numbers other ripped discs of this series already claim."""
+        taken = set()
+        for b in self.batches(disc_id):
+            if b["id"] != skip and b["season"] == season:
+                taken.update(i["episode"] for i in b["items"] if i.get("episode"))
+        for j in self.app.rip.active_jobs():
+            if j["disc_id"] == disc_id and j["mode"] == "tvfile" and j.get("season") == season and j.get("batch") != skip:
+                for p in j["plan"]:
+                    if p["use"] == "episode":
+                        taken.update(range(p["first"], p["last"] + 1))
+        return taken
 
     def _disc(self, disc_id):
         disc = self.app.db.get_disc(int(disc_id))
@@ -139,7 +182,9 @@ class TvService:
     def status(self, disc_id, season=None):
         disc, series = self._disc(disc_id)
         data = self.manifest(disc["id"])
-        out = {"disc": {"id": disc["id"], "title": disc["title"], "year": disc["year"]}, "pending": data, "episodes": [], "have": []}
+        busy = self._in_use(disc["id"])
+        out = {"disc": {"id": disc["id"], "title": disc["title"], "year": disc["year"]}, "pending": data, "episodes": [], "have": [],
+               "waiting": len([b for b in self.batches(disc["id"]) if b["id"] not in busy])}
         season = data["season"] if data else season
         if season is not None:
             out["season"] = season
@@ -150,8 +195,6 @@ class TvService:
     # -- step 1: rip and identify ------------------------------------------------------
     def start_rip(self, disc_id, season=None, drive=None):
         disc, series = self._disc(disc_id)
-        if self.manifest(disc["id"]):
-            raise RipError("This series has ripped titles waiting for you. File or discard them first.")
         rip = self.app.rip
         mk = rip._need_makemkv()
         cfg = self.app.config
@@ -162,7 +205,10 @@ class TvService:
             raise RipError("Invalid drive or season")
         if not 0 <= drive <= 99 or (season is not None and not 0 <= season <= 99):
             raise RipError("Invalid drive or season")
-        job = rip._new_job("tvrip", disc, drive=drive, season=season)
+        with self.lock:
+            batch = 1 + max([b["id"] for b in self.batches(disc["id"])]
+                            + [j.get("batch") or 0 for j in rip.active_jobs() if j["disc_id"] == disc["id"]] + [0])
+            job = rip._new_job("tvrip", disc, drive=drive, season=season, batch=batch)
         rip.spawn(job, disc, mk)
         return dict(job)
 
@@ -180,13 +226,13 @@ class TvService:
         chosen = episode_titles(info["titles"], [e["runtime"] for e in episodes])
         if not chosen:
             raise RipError("No episode-length titles found on this disc")
-        folder = rip._staging_root() / "pending" / ("tv-%d" % disc["id"])
+        folder = self._folder(disc["id"], job["batch"])
         folder.mkdir(parents=True, exist_ok=True)
         need = sum(t["size"] for t in chosen) * 1.1
         free = shutil.disk_usage(folder).free
         if free < need:
             raise RipError("Not enough free space in %s: need about %.1f GB, have %.1f GB." % (folder.parent, need / 1e9, free / 1e9))
-        data = {"season": season, "disc_name": info["disc_name"], "items": []}
+        data = {"id": job["batch"], "season": season, "disc_name": info["disc_name"], "items": []}
         stage = rip._stage(job)
         for n, title in enumerate(chosen):
             rip._check_cancel(job)
@@ -209,13 +255,14 @@ class TvService:
             for extra in made[1:]:
                 extra.unlink()
             data["items"].append({"title": title["id"], "seconds": title["seconds"], "name": title["name"], "file": str(dest), "thumb": ""})
-            have = present_episodes(series, season)
+            have = present_episodes(series, season) | self._spoken_for(disc["id"], season, skip=data["id"])
             by_order(data["items"], episodes, max(have) + 1 if have else 1)
-            self._save(disc["id"], data)        # after every title: a failure never loses what is already ripped
+            self._put(disc["id"], data)         # after every title: a failure never loses what is already ripped
         if self.app.config.get("rip_auto_eject"):
             eject(rip.drive_device(job["drive"]))
+        rip._set(job, ripped=True)              # the drive is free for the next disc while this one is identified
         self.identify(job, disc, data, episodes)
-        self._save(disc["id"], data)
+        self._put(disc["id"], data)
         return "%d titles ripped. Check the episode list, then file them." % len(data["items"])
 
     # -- telling episodes apart -----------------------------------------------------------
@@ -293,6 +340,11 @@ class TvService:
             raise RipError("Choose a HandBrake preset in Settings, or keep the episodes as ripped")
         items = {i["title"]: i for i in data["items"]}
         plan, used = [], present_episodes(series, data["season"])
+        for j in self.app.rip.active_jobs():      # and what is being filed right now
+            if j["disc_id"] == disc["id"] and j["mode"] == "tvfile" and j["season"] == data["season"]:
+                for p in j["plan"]:
+                    if p["use"] == "episode":
+                        used.update(range(p["first"], p["last"] + 1))
         for c in choices if isinstance(choices, list) else []:
             try:
                 title, use = int(c["title"]), c.get("use", "episode")
@@ -312,7 +364,7 @@ class TvService:
             plan.append({"title": title, "use": use, "first": first, "last": last})
         if not plan or len({p["title"] for p in plan}) != len(plan):
             raise RipError("That episode list is not valid")
-        job = self.app.rip._new_job("tvfile", disc, season=data["season"], plan=plan, remux=remux,
+        job = self.app.rip._new_job("tvfile", disc, season=data["season"], batch=data["id"], plan=plan, remux=remux,
                                     preset="" if remux else preset, custom_args="")
         self.app.rip.spawn(job, disc, None)
         return dict(job)
@@ -320,7 +372,9 @@ class TvService:
     def _file(self, job, disc):
         rip = self.app.rip
         _, series = self._disc(disc["id"])
-        data = self.manifest(disc["id"])
+        data = next((b for b in self.batches(disc["id"]) if b["id"] == job["batch"]), None)
+        if not data:
+            raise RipError("Those ripped titles are gone")
         season = data["season"]
         base = re.sub(r"\s*\[tmdbid-\d+\]$", "", disc["folder"])
         rip._stage(job)
@@ -359,21 +413,14 @@ class TvService:
             if source.is_file():
                 source.unlink()
             data["items"].remove(item)
-            self._save(disc["id"], data)
-        if not data["items"]:
-            self._forget(disc["id"])
+            self._put(disc["id"], data)
         rip._set(job, output=str(series))
         return "%d files added to your TV folder" % filed
 
-    def _forget(self, disc_id):
-        try:
-            self._manifest_path(disc_id).unlink()
-        except OSError:
-            pass
-        shutil.rmtree(self.app.rip._staging_root() / "pending" / ("tv-%d" % disc_id), ignore_errors=True)
-
     def discard(self, disc_id):
+        """Throw away the ripped disc that is up for checking; others stay."""
         disc, _ = self._disc(disc_id)
-        if any(j["disc_id"] == disc["id"] for j in self.app.rip.active_jobs()):
-            raise RipError("Wait for the current job to finish")
-        self._forget(disc["id"])
+        data = self.manifest(disc["id"])
+        if not data:
+            raise RipError("Nothing is waiting for this series")
+        self._put(disc["id"], dict(data, items=[]))

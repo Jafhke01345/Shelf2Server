@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -80,8 +81,6 @@ class TvDisc(AppCase):
         items = self.app.tv.manifest(self.disc["id"])["items"]
         self.assertEqual([(i["title"], i["episode"]) for i in items], [(0, 1), (1, 2), (2, 3)])
         self.assertEqual(list(self.tv.rglob("*.mkv")), [])          # nothing is filed before it is confirmed
-        with self.assertRaises(RipError):
-            self.app.tv.start_rip(self.disc["id"])
         same = [{"title": 0, "episode": 1}, {"title": 1, "episode": 1}]
         with self.assertRaises(RipError):
             self.app.tv.start_file(self.disc["id"], same)
@@ -97,6 +96,35 @@ class TvDisc(AppCase):
         self.app.tv.start_rip(self.disc["id"])                      # the next disc starts after what is there
         self.finish()
         self.assertEqual(self.app.tv.manifest(self.disc["id"])["items"][0]["episode"], 3)
+
+    def test_next_disc_while_the_last_waits_to_be_checked(self):
+        tv = self.app.tv
+        for _ in range(2):
+            tv.start_rip(self.disc["id"])
+            self.finish()
+        first, second = tv.batches(self.disc["id"])
+        self.assertEqual(([i["episode"] for i in first["items"]], [i["episode"] for i in second["items"]][:1]), ([1, 2, 3], [4]))
+        self.assertTrue(all(Path(i["file"]).is_file() for b in (first, second) for i in b["items"]))
+        self.assertEqual((tv.status(self.disc["id"])["pending"]["id"], tv.status(self.disc["id"])["waiting"]), (first["id"], 2))
+        tv.start_file(self.disc["id"], [{"title": i["title"], "episode": i["episode"]} for i in first["items"]])
+        self.finish()
+        self.assertEqual([b["id"] for b in tv.batches(self.disc["id"])], [second["id"]])
+        self.assertTrue(all(Path(i["file"]).is_file() for i in second["items"]))
+        tv.discard(self.disc["id"])
+        self.assertEqual(tv.batches(self.disc["id"]), [])
+
+    def test_a_conversion_does_not_hold_the_drive(self):
+        movie = self.app.db.add_disc({"title": "Alien", "year": "1979", "tmdb_id": 348})
+        job = self.app.rip._new_job("convert", movie)          # converting, nothing in the drive
+        self.addCleanup(self.app.rip._jobs.pop, job["id"], None)
+        self.assertEqual(self.app.rip.reading_jobs(), [])
+        self.app.tv.start_rip(self.disc["id"])
+        deadline = time.time() + 30
+        while time.time() < deadline and not self.app.tv.batches(self.disc["id"]):
+            time.sleep(0.05)
+        self.assertTrue(self.app.tv.batches(self.disc["id"]))
+        while time.time() < deadline and len(self.app.rip.active_jobs()) > 1:
+            time.sleep(0.05)
 
     def test_ai_title_card_beats_disc_order(self):
         cards = ["Always on Sunday", "Happy Anniversary", "My Incredible Shrinking Master"]

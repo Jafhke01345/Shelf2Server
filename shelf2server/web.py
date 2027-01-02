@@ -446,6 +446,19 @@ def restoration_start(h):
     h.send_json({"job": job, "queued": not job}, 202)
 
 
+@route("POST", "/api/restoration/folder")
+def restoration_folder(h):
+    body = h.json()
+    try:
+        result = h.app.restoration.add_folder(str(body.get("folder") or ""), str(body.get("profile") or "auto"),
+                                              str(body.get("deinterlace") or "auto"))
+    except RestorationError as exc:
+        raise HttpError(400, str(exc))
+    h.audit_target = str(body.get("folder") or "")
+    h.audit_detail = "queued=%d" % result["added"]
+    h.send_json(result, 202)
+
+
 @route("POST", "/api/restoration/queue/remove")
 def restoration_queue_remove(h):
     entry = h.json().get("id")

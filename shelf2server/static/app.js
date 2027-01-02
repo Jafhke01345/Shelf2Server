@@ -417,10 +417,17 @@ function upscaleForm(st, title, onStarted) {
     list.value = [...list.options].some(o => o.value === path) ? path : '';
   };
   list.onchange = () => choose(list.value);
+  const folders = h('select', { 'aria-label': 'Season or folder' }, h('option', { value: '' }, 'Pick a season or folder…'));
+  const addFolder = guard(async () => {
+    if (!folders.value) throw new Error('Choose a folder first');
+    const r = await api('/api/restoration/folder', { method: 'POST', body: { folder: folders.value, profile: profile.value, deinterlace: deint.value } });
+    toast(r.added + ' added to the queue' + (r.skipped.length ? ', ' + r.skipped.length + ' skipped: ' + r.skipped[0] : '')); await onStarted();
+  });
   api('/api/restoration/library').then(r => {
     list.replaceChildren(h('option', { value: '' }, r.files.length ? 'Pick a movie (' + r.files.length + (r.truncated ? '+' : '') + ' found)…' : 'No videos in your Movies folder yet'),
       ...r.files.map(f => h('option', { value: f.path }, f.label)));
     list.value = [...list.options].some(o => o.value === source) ? source : '';
+    folders.append(...(r.folders || []).map(f => h('option', { value: f.path }, f.label)));
   }).catch(e => list.replaceChildren(h('option', { value: '' }, e.message)));
   const start = guard(async () => {
     if (!source) throw new Error('Choose a movie first');
@@ -438,7 +445,10 @@ function upscaleForm(st, title, onStarted) {
     h('label', {}, 'New file name'), name,
     h('label', {}, 'Restoration profile'), profile, h('label', {}, 'Interlacing'), deint,
     h('p', { class: 'small muted' }, 'Auto looks at the picture size, interlacing and what kind of footage it is, then shows what it chose. Pick a profile yourself to override it.'),
-    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start or add to queue')));
+    h('div', { class: 'row' }, h('button', { class: 'primary', onclick: start }, 'Start or add to queue')),
+    h('h3', {}, 'A whole season or folder'), folders,
+    h('p', { class: 'small muted' }, 'Queues every video in it that has no restored copy yet, with the profile and interlacing chosen above.'),
+    h('div', { class: 'row' }, h('button', { onclick: addFolder }, 'Queue the whole folder')));
 }
 
 /* The same form on the DVD page, for movies already ripped to the server. Progress is shown on the other page. */
@@ -543,7 +553,7 @@ async function viewTv() {
   const drive = h('input', { type: 'number', min: 0, max: 99, placeholder: 'Saved drive', class: 'wide', 'aria-label': 'Drive number' });
   const asRipped = h('input', { type: 'checkbox' });
   const progress = h('div', { class: 'job' }), review = h('div');
-  let shownFor = '';
+  let shownFor = '', onScreen = '';
   const startBtn = h('button', { class: 'primary', onclick: guard(async () => {
     await api('/api/tv/' + disc.value + '/rip', { method: 'POST', body: { season: season.value, drive: drive.value } }); shownFor = ''; tick();
   }) }, 'Read and rip this disc');
@@ -561,11 +571,11 @@ async function viewTv() {
     const file = h('button', { class: 'primary', onclick: guard(async () => {
       const items = rows.map(r => ({ title: r.item.title, use: r.use.value, episode: Number(r.ep.value),
         last: Number(r.ep.value) === r.item.episode ? r.item.last : 0 }));
-      await api('/api/tv/' + disc.value + '/file', { method: 'POST', body: { items, remux: asRipped.checked } }); shownFor = ''; tick();
+      await api('/api/tv/' + disc.value + '/file', { method: 'POST', body: { items, remux: asRipped.checked } }); shownFor = ''; onScreen = ''; tick();
     }) }, 'These are right, add them');
     const drop = h('button', { class: 'danger', onclick: guard(async () => {
-      if (!await ask('Delete the ripped titles for this series? You would need to rip the disc again.', 'Delete')) return;
-      await api('/api/tv/' + disc.value + '/discard', { method: 'POST', body: {} }); shownFor = ''; tick();
+      if (!await ask('Delete these ripped titles? You would need to rip that disc again.', 'Delete')) return;
+      await api('/api/tv/' + disc.value + '/discard', { method: 'POST', body: {} }); shownFor = ''; onScreen = ''; tick();
     }) }, 'Discard');
     return h('div', { class: 'card' }, h('h2', {}, 'Check the episodes · season ' + st.season),
       h('p', { class: 'small muted' }, 'Disc order is often not air order. Look at each picture and reason before adding.'),
@@ -577,26 +587,31 @@ async function viewTv() {
     if (S.view !== 'tv' || S.viewToken !== token) return;
     const id = disc.value;
     let rip; try { rip = await api('/api/rip'); } catch (e) { S.tvTimer = setTimeout(tick, 5000); return; }
-    const mine = (rip.jobs || []).find(x => String(x.disc_id) === id), last = [rip.job, ...rip.history].find(x => x && String(x.disc_id) === id);
-    const j = mine || last;
-    progress.replaceChildren(...(j ? [h('div', { class: 'row sp' }, h('b', {}, j.stage), ripChip(j.status)), h('progress', { class: 'rip', max: 100, value: j.percent }),
+    const mine = (rip.jobs || []).filter(x => String(x.disc_id) === id);
+    const shown = mine.length ? mine : [rip.job, ...rip.history].filter(x => x && String(x.disc_id) === id).slice(0, 1);
+    progress.replaceChildren(...shown.map(j => h('div', {}, h('div', { class: 'row sp' }, h('b', {}, j.stage), ripChip(j.status)), h('progress', { class: 'rip', max: 100, value: j.percent }),
       j.message ? h('p', { class: 'small muted' }, j.message) : null,
-      mine ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST', body: { job_id: mine.id } }); }) }, 'Cancel') : null].filter(Boolean) : []));
-    startBtn.disabled = !!mine;
-    if (mine) { review.replaceChildren(); shownFor = ''; S.tvTimer = setTimeout(tick, 1000); return; }
-    const key = id + ':' + (j ? j.id + j.status : '');
-    if (key === shownFor) return;          // do not redraw over choices being made
-    shownFor = key;
-    let st; try { st = await api('/api/tv/' + id); } catch (e) { review.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
-    if (disc.value !== id) return;
-    startBtn.disabled = !!st.pending;
-    asRipped.checked = !!(rip.defaults.remux_only || !rip.tools.handbrake);   // same choice as Settings
-    review.replaceChildren(...(st.pending ? [table(st)] : []));
+      mine.includes(j) ? h('button', { class: 'danger sm', onclick: guard(async () => { await api('/api/rip/cancel', { method: 'POST', body: { job_id: j.id } }); }) }, 'Cancel') : null)));
+    startBtn.disabled = mine.some(j => j.mode === 'tvrip' && !j.ripped) || rip.reading >= rip.stations;
+    // Ask again only when a job starts, frees its drive or ends.
+    const key = id + ':' + shown.map(j => j.id + j.status + (j.ripped ? 'r' : '')).join();
+    if (key !== shownFor) {
+      let st; try { st = await api('/api/tv/' + id); } catch (e) { review.replaceChildren(h('p', { class: 'msg bad' }, e.message)); return; }
+      if (disc.value !== id || S.view !== 'tv' || S.viewToken !== token) return;
+      shownFor = key;
+      const batch = st.pending ? id + ':' + st.pending.id : '';
+      if (batch !== onScreen) {            // never redraw over choices being made
+        onScreen = batch;
+        asRipped.checked = !!(rip.defaults.remux_only || !rip.tools.handbrake);   // same choice as Settings
+        review.replaceChildren(...(st.pending ? [table(st)] : []));
+      }
+    }
+    if (mine.length) S.tvTimer = setTimeout(tick, 1000);
   }
   disc.onchange = () => { S.tvDisc = Number(disc.value); shownFor = ''; tick(); };
   $('#view').append(h('h2', {}, 'TV discs'), h('div', { class: 'card' },
     h('label', {}, 'Series'), disc, h('label', {}, 'Season (0 for specials)'), season, h('label', {}, 'Drive'), drive,
-    h('p', { class: 'small muted' }, 'For a box set, do one disc at a time. Episodes you already have are remembered, so the next disc carries on from there.'),
+    h('p', { class: 'small muted' }, 'For a box set, put the next disc in as soon as the tray opens. You can check and add one disc while the next is ripping.'),
     h('div', { class: 'row' }, startBtn)), h('div', { class: 'card jobcard' }, progress), review);
   tick();
 }
@@ -687,7 +702,7 @@ async function viewRip() {
   const queueCall = guard(async body => { await api('/api/rip/queue', { method: 'POST', body }); R.wasActive = true; tick(); });
   const convertOpts = () => Object.assign({ keep_original: keepOrig.checked }, R.mode === 'keep' ? { remux: true } : encodeOpts());
   function renderJob(s) {
-    const running = s.jobs || [], full = running.length >= s.stations, active = full;
+    const running = s.jobs || [], full = s.reading >= s.stations, active = running.some(j => j.mode === 'convert');
     const jobs = running.length ? running : (s.job ? [s.job] : []);
     startBtn.disabled = full;
     jobBox.replaceChildren(...(jobs.length ? jobs.map(jobView) : [h('p', { class: 'muted' }, 'Nothing has run yet. Pick a movie, insert its disc and press the button.')]),

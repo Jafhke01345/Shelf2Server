@@ -129,7 +129,7 @@ class AutoRip:
 
     def _busy(self):
         """No station free."""
-        return len(self.app.rip.active_jobs()) >= self.app.rip.stations()
+        return len(self.app.rip.reading_jobs()) >= self.app.rip.stations()
 
     def poll_once(self):
         """One look at the drives. Returns what happened (for tests and the log)."""
@@ -164,7 +164,7 @@ class AutoRip:
                     self.handled.pop(idx)
             if self.waiting and self.waiting["drive"] not in present:
                 self.waiting = None
-        ripping = {j["drive"] for j in self.app.rip.active_jobs() if j["mode"] in ("rip", "tvrip")}
+        ripping = {j["drive"] for j in self.app.rip.reading_jobs()}
         for idx, d in sorted(present.items()):
             if idx in ripping:
                 continue

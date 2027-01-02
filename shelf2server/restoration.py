@@ -253,20 +253,67 @@ class RestorationService:
         except Exception as exc:
             raise RestorationError(str(exc))
 
+    def _roots(self):
+        """The Movies folder, then the TV folder when there is one."""
+        from .jellyfin import ExportError, root_for
+        roots = []
+        for kind, label in (("movie", ""), ("tv", "TV: ")):
+            try:
+                roots.append((root_for(self.app.config, kind).resolve(), label))
+            except ExportError:
+                continue
+        return roots
+
     def library(self, limit=5000):
-        """Every video in the Movies folder (the one Jellyfin reads), for the movie picker."""
-        root, found = self._library_root(), []
+        """Every video Jellyfin reads, for the picker, and the folders that hold them."""
+        self._library_root()            # say so when there is no Movies folder
+        found, folders, truncated = [], {}, False
+        for root, label in self._roots():
+            for path in self._videos(root):
+                if len(found) >= limit:
+                    truncated = True
+                    break
+                name = label + path.relative_to(root).as_posix()
+                found.append({"path": str(path), "label": name})
+                parent = path.parent
+                while parent != root:
+                    folders[str(parent)] = label + parent.relative_to(root).as_posix()
+                    parent = parent.parent
+        found.sort(key=lambda f: f["label"].lower())
+        return {"files": found, "truncated": truncated,
+                "folders": sorted(({"path": p, "label": n} for p, n in folders.items()), key=lambda f: f["label"].lower())}
+
+    def _videos(self, root):
         for folder, dirs, names in os.walk(str(root)):
             dirs[:] = sorted(d for d in dirs if not d.startswith("."))
             for name in sorted(names):
                 path = Path(folder) / name
                 if name.startswith(".") or path.suffix.lower() not in VIDEO_TYPES or not _inside(path, root):
                     continue
-                found.append({"path": str(path), "label": path.relative_to(root).as_posix()})
-                if len(found) >= limit:
-                    return {"files": found, "truncated": True}
-        found.sort(key=lambda f: f["label"].lower())
-        return {"files": found, "truncated": False}
+                yield path
+
+    def add_folder(self, folder, profile="auto", deinterlace="auto"):
+        """Queue every video in a folder (a season, or a whole series) that has no restored copy yet."""
+        try:
+            folder = Path(str(folder)).resolve()
+        except (OSError, ValueError, RuntimeError):
+            raise RestorationError("That folder path is not valid")
+        if not folder.is_dir() or not any(_inside(folder, root) and folder != root for root, _ in self._roots()):
+            raise RestorationError("Choose a folder inside your Movies or TV folder")
+        added, skipped = 0, []
+        videos = [p for p in self._videos(folder)
+                  if not p.stem.endswith(" - Restored") and not p.with_name(p.stem + " - Restored.mkv").exists()]
+        if len(videos) > 200:
+            raise RestorationError("That folder has %d videos. Choose one season at a time." % len(videos))
+        for path in videos:
+            try:
+                self.add(str(path), profile, deinterlace)
+                added += 1
+            except RestorationError as exc:
+                skipped.append("%s: %s" % (path.name, exc))
+        if not added:
+            raise RestorationError(skipped[0] if skipped else "Nothing there needs upscaling")
+        return {"added": added, "skipped": skipped[:20]}
 
     def browse(self, rel=""):
         """One folder of the Movies library. Nothing outside it can be listed."""
@@ -315,12 +362,11 @@ class RestorationService:
             raise RestorationError("Choose an existing supported video file")
         # Keep arbitrary paths out of this API: a file must be in the movie library, or have been picked by
         # someone at this computer in its own file window.
-        from .jellyfin import root_for
-        try:
-            root = root_for(self.app.config, "movie").resolve()
-        except Exception:
-            root = None
-        if str(source) not in self.picked and not (root and _inside(source, root)):
+        roots = [root for root, _ in self._roots()]
+
+        def in_library(path):
+            return any(_inside(path, root) for root in roots)
+        if str(source) not in self.picked and not in_library(source):
             raise RestorationError("Choose a movie from your Movies folder, or use Browse")
         # "Name - Label" is how Jellyfin recognises another version of the same movie.
         dest = output or source.with_name(source.stem + " - Restored.mkv")
@@ -331,7 +377,7 @@ class RestorationService:
         if dest == source or dest.exists():
             raise RestorationError("Output already exists; choose a new output name")
         beside = str(source) in self.picked and dest.parent == source.parent
-        if not (beside or str(dest.parent) in self.picked or (root and _inside(dest, root))):
+        if not (beside or str(dest.parent) in self.picked or in_library(dest)):
             raise RestorationError("Save inside your Movies folder, or use Choose folder")
         return source, dest
 

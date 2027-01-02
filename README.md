@@ -176,9 +176,13 @@ Movies/The Matrix (1999) [tmdbid-603]/The Matrix (1999)-poster.jpg
 
 **Library → Compare folder** reads your Movies folder and shows what is there but not marked done, what still needs ripping, what is marked done but missing, and files the Library does not know. It never changes a file, and statuses change only when you press the button. TV is not checked.
 
+## Working while discs rip
+
+A drive is only busy while a disc is being read. Conversions and filing carry on behind it, one conversion at a time. For a box set, put the next disc in when the tray opens; each ripped disc waits its turn on the TV page to be checked.
+
 ## Upscaling queue
 
-Start another movie while one is running and it waits in line. The line is saved to disk, so it carries on after you close the app or restart the computer. An interrupted movie starts again from the beginning (Video2X cannot resume part way), and one interrupted three times is taken out. Cancelling a job moves on to the next.
+Start another movie while one is running and it waits in line. **Queue the whole folder** adds a season at once, from the Movies or TV folder. The line is saved to disk, so it carries on after you close the app or restart the computer. An interrupted movie starts again from the beginning (Video2X cannot resume part way), and one interrupted three times is taken out. Cancelling a job moves on to the next.
 
 ## Auto upscaling settings
 
