@@ -759,6 +759,10 @@ class RipService:
             except (TypeError, ValueError):
                 runtime = 0
             wanted, why, sure = pick_main(info["titles"], runtime)
+            known, release = self.app.discdb.identify(disc.get("tmdb_id"), "movie", info["titles"])
+            listed = [n for n, what in known.items() if what["type"].lower() == "mainmovie"]
+            if len(listed) == 1:
+                wanted, why, sure = listed[0], "TheDiscDB lists it as the movie (%s)" % release, True
             self._set(job, title_reason=why, title_sure=sure)
             if not sure and self.app.config.get("rip_strict_title"):
                 raise RipError("Not sure which title is the movie (%s). Open Rip, pick the title, and start again." % why)

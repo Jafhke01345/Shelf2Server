@@ -6,6 +6,7 @@ Nothing is named or moved into the TV folder until someone confirms the list.
 """
 import base64
 import difflib
+import glob
 import json
 import logging
 import os
@@ -221,9 +222,17 @@ class TvService:
         _, series = self._disc(disc["id"])
         rip._set(job, status="scanning", stage="Reading disc", message="Reading titles from the disc")
         info = rip.titles(job["drive"])
-        season = job["season"] if job["season"] is not None else (season_from_label(info["disc_name"]) or 1)
+        known, release = self.app.discdb.identify(disc.get("tmdb_id"), "tv", info["titles"])
+        seasons = [w["season"] for w in known.values() if w["type"].lower() == "episode" and w["season"]]
+        season = job["season"] if job["season"] is not None else (
+            max(set(seasons), key=seasons.count) if seasons else season_from_label(info["disc_name"]) or 1)
         episodes = self.episodes(disc, season)
         chosen = episode_titles(info["titles"], [e["runtime"] for e in episodes])
+        if known:
+            # The catalogue knows better than running time which titles are episodes, and finds the special features.
+            wanted = {n for n, w in known.items() if w["type"].lower() in ("episode", "extra", "deletedscene")}
+            wanted |= {t["id"] for t in chosen if t["id"] not in known}
+            chosen = sorted((t for t in info["titles"] if t["id"] in wanted), key=lambda t: t["id"])
         if not chosen:
             raise RipError("No episode-length titles found on this disc")
         folder = self._folder(disc["id"], job["batch"])
@@ -257,6 +266,7 @@ class TvService:
             data["items"].append({"title": title["id"], "seconds": title["seconds"], "name": title["name"], "file": str(dest), "thumb": ""})
             have = present_episodes(series, season) | self._spoken_for(disc["id"], season, skip=data["id"])
             by_order(data["items"], episodes, max(have) + 1 if have else 1)
+            self._apply_catalogue(data, known, release, episodes)
             self._put(disc["id"], data)         # after every title: a failure never loses what is already ripped
         if self.app.config.get("rip_auto_eject"):
             eject(rip.drive_device(job["drive"]))
@@ -264,6 +274,24 @@ class TvService:
         self.identify(job, disc, data, episodes)
         self._put(disc["id"], data)
         return "%d titles ripped. Check the episode list, then file them." % len(data["items"])
+
+    @staticmethod
+    def _apply_catalogue(data, known, release, episodes):
+        numbers = {e["number"] for e in episodes}
+        for item in data["items"]:
+            what = known.get(item["title"])
+            if not what:
+                continue
+            kind = what["type"].lower()
+            if kind == "episode" and what["season"] == data["season"] and what["episode"] in numbers:
+                item.update(episode=what["episode"], last=what["last"] if what["last"] > what["episode"] else 0,
+                            how="TheDiscDB lists this disc (%s)" % release, sure=True, listed=True)
+            elif kind == "episode":
+                item.update(episode=0, last=0, sure=False, listed=True,
+                            how="TheDiscDB says this is season %d episode %d" % (what["season"], what["episode"]))
+            else:
+                item.update(use="extra", episode=0, last=0, sure=True, listed=True, label=what["name"],
+                            how="TheDiscDB: special feature%s" % (", \"%s\"" % what["name"] if what["name"] else ""))
 
     # -- telling episodes apart -----------------------------------------------------------
     def _still(self, video, at, path, width):
@@ -288,6 +316,10 @@ class TvService:
                      percent=round(80 + n * 20.0 / len(data["items"]), 1))
             still = scratch / ("%d-%d.jpg" % (disc["id"], item["title"]))
             item["thumb"] = self._still(item["file"], min(90, item["seconds"] // 4), still, 240) or ""
+            if item.get("listed"):              # the catalogue has said what this one is
+                if still.exists():
+                    still.unlink()
+                continue
             found, how = 0, ""
             _, tag = self.app.tidy.probe(item["file"])
             for text, where in ((tag, "the video's title tag"), (item["name"], "the disc's title name")):
@@ -393,6 +425,9 @@ class TvService:
                 else:
                     folder = series / "extras"
                     name = "Season %d %s title %d" % (season, re.sub(r"[^\w ]+", " ", data["disc_name"] or "disc").strip()[:60], p["title"])
+                    label = re.sub(r"[^\w ()\[\],.'&!-]+", " ", item.get("label") or "").strip(" .")[:100]
+                    if label:
+                        name = label if not list((series / "extras").glob(glob.escape(label) + ".*")) else "%s (%s)" % (label, name)
                 out, ext, span = source, ".mkv", 100.0 / len(job["plan"])
                 if not job["remux"]:
                     while not rip._encode.acquire(timeout=0.2):

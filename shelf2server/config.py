@@ -42,6 +42,7 @@ DEFAULTS = {
     "tidy_rename": True,         # folder cleanup renames files to "Title (Year)", like a disc rip
     "rip_stations": 1,          # how many jobs may run at once (one rip per drive)
     "health_min_free_gb": 20,   # warn when a library or staging folder has less free space (0 = off)
+    "discdb_enabled": True,     # ask TheDiscDB what the titles on a disc are (sends the TMDB number only)
     "ai_enabled": False,        # optional AI helpers (Ollama or any OpenAI-compatible server)
     "ai_url": "http://localhost:11434/v1",
     "ai_model": "qwen3.5:4b",

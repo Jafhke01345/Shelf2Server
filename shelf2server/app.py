@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 
+from .discdb import DiscDb
 from .assistant import AssistantService
 from . import __version__
 from .auth import Auth
@@ -89,6 +90,7 @@ class App:
         self.health = HealthService(self)
         self.assistant = AssistantService(self)
         self.tv = TvService(self)
+        self.discdb = DiscDb(self)
         self._refresh_timer = None
         self._refresh_lock = threading.Lock()
         if self.config.get("ui_mode") not in ("simple", "advanced"):

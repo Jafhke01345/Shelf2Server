@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- TheDiscDB: when the community catalogue knows a disc, episodes, special features and the main movie are identified from it.
 - Keep working while discs rip: converting and filing no longer hold up the drive, the next disc of a box set can be ripped while the last waits to be checked, and a whole season folder can be queued for upscaling.
 - Upscaling jobs can be queued. The queue is saved to disk, and a job interrupted by closing the app or a crash starts again.
 - Conversions use the graphics chip automatically (NVENC, Quick Sync, VCE, VideoToolbox) and fall back to the processor; Settings can force either. Upscaling's final encode now tries Intel, AMD and Apple encoders too.

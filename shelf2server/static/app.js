@@ -563,6 +563,7 @@ async function viewTv() {
       const ep = h('select', { 'aria-label': 'Episode for title ' + item.title }, h('option', { value: 0 }, 'Choose…'),
         st.episodes.map(e => h('option', { value: e.number }, 'E' + String(e.number).padStart(2, '0') + ' ' + e.name + (st.have.includes(e.number) ? ' (have it)' : ''))));
       ep.value = item.episode || 0;
+      use.value = item.use || 'episode';
       return { item, use, ep, el: h('tr', {}, h('td', {}, item.thumb ? h('img', { src: item.thumb, alt: 'Frame from title ' + item.title, width: 160 }) : null),
         h('td', { class: 'small' }, 'Title ' + item.title, h('br'), Math.round(item.seconds / 60) + ' min'),
         h('td', {}, use, ' ', ep, item.last ? h('span', { class: 'small' }, ' to E' + item.last) : null,
@@ -1579,6 +1580,7 @@ async function viewSettings() {
         h('div', { class: 'card' }, h('h2', {}, 'About'), h('p', { class: 'muted small' }, 'Metadata and images come from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.'))]],
       ['matching', 'Matching and Jellyfin', [
         section('Title matching', null, [tmdb, upcKey], 'tmdb', h('div', {}, h('label', {}, 'Saving'), h('label', { class: 'row' }, auto, ' Save sure matches automatically (uncheck to confirm every disc in Review)'))),
+        extra.discdb,
         section('Jellyfin', 'Optional. With the address and key, the app can flag discs Jellyfin already has. Create the key in Jellyfin under Dashboard, API Keys.', [jfUrl, jfKey], null, jfStatus)]],
       ['files', 'Folders and cleanup', [
         section('Library folders', 'Where exported folders go. These are the folders Jellyfin reads. The app only creates new folders and never overwrites media.', [movies, tv], 'folders'),
@@ -1802,6 +1804,10 @@ function newSettingsCards(c, save) {
   const ai = card('AI helpers', 'Optional and off by default. Suggests movie titles for messy file names (you approve them in the cleanup preview), keeps the pipeline tiles up to date by itself, reads titles from box photos in Review and explains failed jobs. There is no chat box. Runs on your own model server (llama.cpp or Ollama). If you point it at an online service, file names, photos and error logs are sent there.',
     [aiL, autoTL, autoYL, h('label', {}, 'Minutes between runs (5 or more)'), autoM, h('label', {}, 'Server address (OpenAI-compatible)'), aiUrl, h('label', {}, 'Model'), aiModel, h('label', {}, 'API key'), aiKey], [aiOnBox, autoT, autoY, autoM, aiUrl, aiModel, aiKey], 'ai');
 
+  const [discdbOn, discdbL] = chk('discdb_enabled', 'Use TheDiscDB to recognise discs');
+  const discdb = card('TheDiscDB', 'A community catalogue of what is on each disc. When it knows yours, episodes and special features are named from it. Only the TMDB number of the movie or series is sent. No key needed.',
+    [discdbL], [discdbOn]);
+
   const hands = card('Hands-free ripping', 'The easiest way through a shelf: scan the box, put the disc in, take it out when the tray opens. The main movie is chosen by matching the TMDB runtime, which avoids the fake titles some discs carry.',
     [arL, ejL, jrL, stL, h('label', {}, 'A scan counts as \u201cthe disc in your hand\u201d for this many minutes'), win], [ar, ej, jr, st, win]);
 
@@ -1827,7 +1833,7 @@ function newSettingsCards(c, save) {
   const sec2 = card('Security and data retention', (c.paths_locked ? 'Program paths and folders are locked on this server (UPC_LOCK_PATHS). ' : '') + 'Changing program paths, folders, sign-in or backup targets asks for your password again if you signed in more than 15 minutes ago. Old entries are deleted once a day. 0 keeps everything.',
     [h('div', { class: 'grid2' }, h('div', {}, h('label', {}, 'Sign out after this many idle hours'), idle), h('div', {}, h('label', {}, 'Keep the audit log (days)'), ak),
       h('div', {}, h('label', {}, 'Keep finished scans in the feed (days)'), sk), h('div', {}, h('label', {}, 'Keep job history (days)'), jk))], [idle, ak, sk, jk]);
-  return { hands, notify, offsite, sso, security: sec2, station, health, ai };
+  return { hands, notify, offsite, sso, security: sec2, station, health, ai, discdb };
 }
 
 boot().catch(e => toast(e.message, 'bad'));

@@ -204,6 +204,10 @@ Open a TV series in the Library and press **Rip episodes** (MakeMKV, a TMDB key 
 
 Nothing is named until you confirm. For a box set, repeat per disc. Subtitles are not extracted for TV yet.
 
+## TheDiscDB
+
+When you rip, the app asks [TheDiscDB](https://thediscdb.com) for the discs of that movie or series and looks for one whose title sizes and running times match yours. If one does, its listing picks the main movie, numbers the TV episodes and names special features. If the site does not know the disc, or cannot be reached, the usual matching is used. Only the TMDB number is sent; turn it off under Settings > Matching and Jellyfin.
+
 ## AI helpers (optional)
 
 Off by default. Run a model server such as [llama.cpp](https://github.com/ggml-org/llama.cpp) or [Ollama](https://ollama.com) with a small model (Qwen3.5 4B), then turn the helpers on in **Settings, AI helpers**. There is no chat box: the model is only asked small, fixed questions by the app.
